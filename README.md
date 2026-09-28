@@ -1,0 +1,100 @@
+# SwiftModelHub
+
+Pure Swift Hugging Face downloads and shared model storage for Apple apps.
+No inference engine, llama.cpp, native binary targets, or model weights.
+
+Requires Swift 6.2, macOS 26.4+ or iOS 16.4+. Add the `SwiftModelHub` library
+product to your app and import `SwiftModelHub`. For local development, clone
+this repository beside Lexeme, VoiceTyper, Compendium and SwiftLlamaCPP.
+
+This package owns file transfers, checksum verification, asset descriptions,
+progress reporting, and App Group disk storage. It does not own inference KV
+caches or Core AI specialization caches. The app owns its catalog, snapshot
+selection and model-specific bundle validation. Existing client storage roots
+and shared directory conventions are preserved from SwiftLlamaCPP.
+
+## Download and manage models
+
+```swift
+import SwiftModelHub
+
+let model = ModelAsset(
+    id: "my-model", displayName: "My Model", quantization: "Q4_K_M",
+    fileName: "model.gguf", downloadURL: downloadURL)
+let assets = HuggingFaceModelAssetManager(catalog: [model], applicationSupportDirectory: appDirectory)
+try await assets.downloadLanguageModel(model) { progress in
+    // Main-actor callback: update the app's download UI.
+    print(progress.summary)
+}
+let modelURL = await assets.localModelURL(for: model)
+```
+
+The app supplies its own catalog and application-support root. Models live beneath its
+`Models` directory. Hugging Face repository paths are preserved; callers can also supply
+custom URLs and local files. Optional projector and drafter assets are explicit.
+The downloader shares ten transfer slots across all files on an asset manager. Files of
+at least 128 MiB use two to ten ranges (roughly 64 MiB per range until the ten-range cap),
+leaving unused slots for other files. Servers without range support use one stream.
+Cancellation covers HEAD probes and writes; failures never install
+an incomplete range download. No Hugging Face token is read or sent. Discovery does not
+delete existing model files. `cancelLanguageModelDownload`, `deleteLanguageModel`, `status`,
+and `discoveredLocalModels` cover lifecycle operations.
+
+For Core ML bundles or other non-GGUF assets, call `downloadFile(from:to:expectedFileSizeBytes:progress:)`
+concurrently for each file, using the same manager. The caller owns repository file listing,
+revision selection, and bundle layout. The downloader creates parent directories, reuses
+files matching the supplied size and checksum, and validates downloads before replacing their destinations.
+Cancel the calling task to cancel a file's active and queued transfers.
+
+All Hugging Face resolve downloads verify the Hub's SHA-256 for LFS/Xet files,
+or Git blob SHA-1 for ordinary Git files. The checksum is captured from Hub
+metadata before CDN redirection; missing or invalid Hub checksums fail the
+download. Verification covers model, projector, drafter, parallel-range and
+single-stream transfers, including reuse of completed files. Hashing uses
+bounded buffers and cancellation checks. A mismatch preserves the existing
+destination and discards only the failed staging transfer.
+
+Callers do not need publisher checksum manifests for Hugging Face downloads.
+For other sources, an explicit `expectedSHA256` can provide verification.
+Non-Hub URLs without an explicit checksum retain size validation; the library
+cannot invent a trusted digest.
+
+### Sharing downloaded models between apps
+
+Pass `sharedStorage: SharedModelStorage(appGroupIdentifier:clientIdentifier:)` to the
+asset manager. Every participating app needs the same App Group entitlement and its
+own stable client identifier (normally its bundle identifier). Lexeme and Compendium
+use `group.zeropascals.Models`; register that group for both App IDs and regenerate
+their provisioning profiles, or let Xcode automatic signing do so.
+
+The original application-support directory remains the migration source. Status and
+discovery calls migrate existing downloads after matching their SHA-256 against the
+source index or Hugging Face's metadata for the requested URL. Unverified legacy files
+stay in place; a requested revision is downloaded if its provenance cannot be established.
+Local files can migrate without remote metadata. Each app retains a hard link, so removing
+a model in one app preserves the other app's copy. Concurrent requests for the same source
+URL share one download through process locks. Identical file contents occupy one shared blob;
+different source revisions remain distinct. Use matching pinned URLs in both catalogs
+to reuse downloads without fetching them again.
+
+This shares downloaded model assets, not selections, conversations, loaded models, or
+KV caches. Direct `downloadFile` destinations remain caller-managed. Removing an app
+does not automatically remove its links while another app still owns the group;
+remove unwanted models in that app before uninstalling it. If the group is unavailable,
+existing private files remain readable but new shared downloads report a configuration
+error instead of silently creating duplicate private downloads.
+
+## Verification
+
+Run `swift test --no-parallel`. Tests use local HTTP fixtures and temporary
+files; they cover range downloads, fallback, cancellation, corruption, reuse,
+shared references, and publication recovery without downloading model weights.
+
+After publishing a model, compare staging files with the exact HF commit using
+`hf cache verify REPOSITORY --revision COMMIT --local-dir STAGING`. Publisher
+checksum manifests are unnecessary.
+
+## Repository mirrors
+
+GitHub: `git@github.com:coder543/SwiftModelHub.git` (private).
+Forgejo: `forgejo:coder543/SwiftModelHub.git`.

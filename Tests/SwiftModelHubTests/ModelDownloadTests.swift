@@ -1,0 +1,742 @@
+//
+//  HuggingFaceModelDownloadTests.swift
+//  CompendiumTests
+//
+//  Exercises the model-download paths of HuggingFaceModelAssetManager against a
+//  local HTTP server, including parallel range-chunk reassembly and fallback to
+//  a single stream when a server does not honor Range requests.
+//
+
+import CryptoKit
+import Foundation
+import Network
+import Testing
+
+@testable import SwiftModelHub
+
+/// Minimal HTTP server serving one fixed payload with optional Range support.
+private final class LocalRangeHTTPServer: @unchecked Sendable {
+    let payload: Data
+    /// Sent in the HEAD response; when false the manager never attempts parallel chunks.
+    var advertisesRanges = true
+    /// When false, GET requests answer a full 200 body even for Range requests.
+    var honorsRanges = true
+    var reportsNotFound = false
+    var holdsHeadResponses = false
+    var onHeadRequest: (@Sendable () -> Void)?
+    var holdsGetResponses = false
+    var onGetRequest: (@Sendable () -> Void)?
+
+    private let queue = DispatchQueue(label: "CompendiumTests.LocalRangeHTTPServer")
+    private var listener: NWListener?
+    private var connections: [NWConnection] = []
+    private(set) var port: UInt16 = 0
+    private var receivedRangeRequests = 0
+    private var receivedGetRequests = 0
+    private var receivedAuthorization = false
+    private var receivedPaths: Set<String> = []
+    var requestedPathCount: Int { queue.sync { receivedPaths.count } }
+    var rangeRequestCount: Int { queue.sync { receivedRangeRequests } }
+    var getRequestCount: Int { queue.sync { receivedGetRequests } }
+    var sentAuthorization: Bool { queue.sync { receivedAuthorization } }
+
+    init(payload: Data) {
+        self.payload = payload
+    }
+
+    func start() throws -> URL {
+        let parameters = NWParameters.tcp
+        parameters.allowLocalEndpointReuse = true
+        let listener = try NWListener(using: parameters, on: NWEndpoint.Port.any)
+        self.listener = listener
+
+        let ready = DispatchSemaphore(value: 0)
+        listener.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .ready:
+                self.port = listener.port?.rawValue ?? 0
+                ready.signal()
+            case .failed(let error):
+                print("LocalRangeHTTPServer listener failed: \(error)")
+                ready.signal()
+            case .waiting(let error):
+                print("LocalRangeHTTPServer listener waiting: \(error)")
+            default:
+                break
+            }
+        }
+        listener.newConnectionHandler = { [weak self] connection in
+            guard let self else { return }
+            self.connections.append(connection)
+            connection.start(queue: self.queue)
+            self.receiveRequest(connection, buffer: Data())
+        }
+        listener.start(queue: queue)
+        _ = ready.wait(timeout: .now() + 10)
+        guard port != 0 else {
+            throw NSError(domain: "LocalRangeHTTPServer", code: 1)
+        }
+        return URL(string: "http://127.0.0.1:\(port)/model.gguf")!
+    }
+
+    func stop() {
+        queue.sync {
+            listener?.cancel()
+            for connection in connections {
+                connection.cancel()
+            }
+        }
+    }
+
+    private func receiveRequest(_ connection: NWConnection, buffer: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) {
+            [weak self] data, _, isComplete, error in
+            guard let self else { return }
+            var buffer = buffer
+            if let data {
+                buffer.append(data)
+            }
+            if let headerEnd = buffer.range(of: Data("\r\n\r\n".utf8)) {
+                let head = String(
+                    decoding: buffer[buffer.startIndex..<headerEnd.lowerBound], as: UTF8.self)
+                self.respond(connection, head: head)
+            } else if error == nil && !isComplete {
+                self.receiveRequest(connection, buffer: buffer)
+            } else {
+                connection.cancel()
+            }
+        }
+    }
+
+    private func respond(_ connection: NWConnection, head: String) {
+        let lines = head.split(separator: "\r\n", omittingEmptySubsequences: false)
+        let method = lines.first.map { $0.split(separator: " ").first.map(String.init) ?? "" } ?? ""
+        var rangeHeader: String?
+        for line in lines.dropFirst() {
+            let parts = line.split(separator: ":", maxSplits: 1)
+            if parts.first?.lowercased() == "authorization" {
+                receivedAuthorization = true
+            }
+            if parts.count == 2,
+                parts[0].trimmingCharacters(in: .whitespaces).lowercased() == "range"
+            {
+                rangeHeader = parts[1].trimmingCharacters(in: .whitespaces)
+            }
+        }
+
+        func send(_ body: Data, status: String, contentLength: Int, extraHeaders: String) {
+            var response = "HTTP/1.1 \(status)\r\n"
+            response += "Content-Length: \(contentLength)\r\n"
+            response += extraHeaders
+            response += "Connection: close\r\n\r\n"
+            var full = Data(response.utf8)
+            if method != "HEAD" {
+                full.append(body)
+            }
+            Self.sendInChunks(connection, full, chunkSize: 256 * 1024)
+        }
+
+        if reportsNotFound {
+            send(Data(), status: "404 Not Found", contentLength: 0, extraHeaders: "")
+            return
+        }
+        if method == "HEAD" {
+            onHeadRequest?()
+            if holdsHeadResponses { return }
+            let acceptRanges = advertisesRanges ? "Accept-Ranges: bytes\r\n" : ""
+            send(Data(), status: "200 OK", contentLength: payload.count, extraHeaders: acceptRanges)
+            return
+        }
+
+        receivedGetRequests += 1
+        if let path = lines.first?.split(separator: " ").dropFirst().first {
+            receivedPaths.insert(String(path))
+        }
+        onGetRequest?()
+        if holdsGetResponses { return }
+        if let rangeHeader, honorsRanges, rangeHeader.hasPrefix("bytes=") {
+            receivedRangeRequests += 1
+            let parts = rangeHeader.dropFirst("bytes=".count).split(separator: "-")
+            if parts.count == 2, let start = Int64(parts[0]), let end = Int64(parts[1]),
+                start >= 0, end >= start, start < Int64(payload.count)
+            {
+                let clampedEnd = min(end, Int64(payload.count) - 1)
+                let slice = payload.subdata(
+                    in: Range(uncheckedBounds: (Int(start), Int(clampedEnd) + 1)))
+                let extra =
+                    "Accept-Ranges: bytes\r\nContent-Range: bytes \(start)-\(clampedEnd)/\(payload.count)\r\n"
+                send(
+                    slice, status: "206 Partial Content", contentLength: slice.count,
+                    extraHeaders: extra)
+                return
+            }
+            send(Data(), status: "416 Range Not Satisfiable", contentLength: 0, extraHeaders: "")
+            return
+        }
+
+        let acceptRanges = advertisesRanges ? "Accept-Ranges: bytes\r\n" : ""
+        send(payload, status: "200 OK", contentLength: payload.count, extraHeaders: acceptRanges)
+    }
+
+    private static func sendInChunks(
+        _ connection: NWConnection, _ data: Data, chunkSize: Int, offset: Int = 0
+    ) {
+        let end = min(offset + chunkSize, data.count)
+        let slice = data.subdata(in: Range(uncheckedBounds: (offset, end)))
+        connection.send(
+            content: slice,
+            completion: .contentProcessed { error in
+                guard error == nil else { return }
+                if end < data.count {
+                    sendInChunks(connection, data, chunkSize: chunkSize, offset: end)
+                } else {
+                    connection.send(
+                        content: nil, contentContext: .finalMessage, isComplete: true,
+                        completion: .contentProcessed { _ in
+                            connection.cancel()
+                        })
+                }
+            })
+    }
+}
+
+@Suite(.serialized)
+@MainActor
+struct HuggingFaceModelDownloadTests {
+    @Test(arguments: ["single", "parallel", "fallback"])
+    func checksumRejectsCorruptTransfersAndRepairsSameSizeReuse(transport: String) async throws {
+        let payload = Data(repeating: 19, count: 768 * 1024)
+        let digest = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let server = LocalRangeHTTPServer(payload: payload)
+        server.advertisesRanges = transport != "single"
+        server.honorsRanges = transport != "fallback"
+        let url = try server.start()
+        defer { server.stop() }
+        let (manager, root) = Self.makeManager()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let oldMinimum = HuggingFaceModelAssetManager.parallelDownloadMinimumBytes
+        let oldCount = HuggingFaceModelAssetManager.parallelDownloadChunkCount
+        HuggingFaceModelAssetManager.parallelDownloadMinimumBytes = 512 * 1024
+        HuggingFaceModelAssetManager.parallelDownloadChunkCount = 3
+        defer {
+            HuggingFaceModelAssetManager.parallelDownloadMinimumBytes = oldMinimum
+            HuggingFaceModelAssetManager.parallelDownloadChunkCount = oldCount
+        }
+        let target = root.appendingPathComponent("weights.bin")
+        let old = Data(repeating: 42, count: payload.count)
+        try old.write(to: target)
+        await #expect(throws: ModelDownloadIntegrityError.self) {
+            try await manager.downloadFile(
+                from: url, to: target, expectedFileSizeBytes: Int64(payload.count),
+                expectedSHA256: String(repeating: "0", count: 64)
+            ) { _ in }
+        }
+        #expect(try Data(contentsOf: target) == old)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.path) == ["weights.bin"])
+        try await manager.downloadFile(
+            from: url, to: target, expectedFileSizeBytes: Int64(payload.count),
+            expectedSHA256: digest
+        ) { _ in }
+        #expect(try Data(contentsOf: target) == payload)
+        let requests = server.getRequestCount
+        try await manager.downloadFile(
+            from: url, to: target, expectedFileSizeBytes: Int64(payload.count),
+            expectedSHA256: digest
+        ) { _ in }
+        #expect(server.getRequestCount == requests)
+        #expect(transport != "parallel" || server.rangeRequestCount >= 3)
+    }
+
+    @Test(arguments: ["model.gguf", "drafter.gguf", "mmproj.gguf"])
+    func catalogDownloadRejectsIncorrectComponentDigest(component: String) async throws {
+        let payload = Data([1, 2, 3, 4])
+        let server = LocalRangeHTTPServer(payload: payload)
+        let url = try server.start()
+        defer { server.stop() }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = HuggingFaceModelAssetManager(
+            catalog: [], applicationSupportDirectory: root, sharedStorage: nil,
+            checksumResolver: { source in
+                .sha256(
+                    source.lastPathComponent == component
+                        ? String(repeating: "0", count: 64)
+                        : SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined())
+            })
+        let asset = ModelAsset(
+            id: "components", displayName: "Components", quantization: "Test",
+            fileName: "model.gguf", downloadURL: url, expectedFileSizeBytes: 4,
+            expectedProjectorFileSizeBytes: 4,
+            speculativeDrafter: .init(
+                type: .mtp, fileName: "drafter.gguf",
+                downloadURL: url.deletingLastPathComponent().appendingPathComponent("drafter.gguf"),
+                expectedFileSizeBytes: 4),
+            multimodalProjector: .init(
+                repositoryID: "test/repo", fileName: "mmproj.gguf",
+                downloadURL: url.deletingLastPathComponent().appendingPathComponent("mmproj.gguf")))
+        await #expect(throws: ModelDownloadIntegrityError.self) {
+            try await manager.downloadLanguageModel(asset) { _ in }
+        }
+        let rejected: URL
+        switch component {
+        case "drafter.gguf":
+            rejected = await manager.localSpeculativeDrafterURL(for: asset.speculativeDrafter!)
+        case "mmproj.gguf":
+            rejected = await manager.localMultimodalProjectorURL(for: asset.multimodalProjector!)
+        default: rejected = await manager.localModelURL(for: asset)
+        }
+        #expect(!FileManager.default.fileExists(atPath: rejected.path))
+    }
+
+    @Test func requiredProjectorMissingOnServerCannotReportSuccessfulDownload() async throws {
+        let server = LocalRangeHTTPServer(payload: Data([1, 2, 3, 4]))
+        server.reportsNotFound = true
+        let url = try server.start()
+        defer { server.stop() }
+        let (manager, root) = Self.makeManager()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let asset = ModelAsset(
+            id: "audio", displayName: "Audio", quantization: "Test",
+            fileName: "model.gguf", downloadURL: url, expectedFileSizeBytes: 4,
+            expectedProjectorFileSizeBytes: 4,
+            multimodalProjector: .init(
+                repositoryID: "test/audio", fileName: "mmproj.gguf",
+                downloadURL: url.deletingLastPathComponent().appendingPathComponent("mmproj.gguf")))
+        let target = await manager.localModelURL(for: asset)
+        try FileManager.default.createDirectory(
+            at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try server.payload.write(to: target)
+        await #expect(throws: ModelAssetError.self) {
+            try await manager.downloadLanguageModel(asset) { _ in }
+        }
+        #expect(try Data(contentsOf: target) == server.payload)
+    }
+    @Test(arguments: [false, true], ["model", "drafter", "projector"])
+    func changedExpectedSizeReplacesOnlyTheIncompleteAsset(shared: Bool, component: String)
+        async throws
+    {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let payload = Data([5, 4, 3, 2, 1])
+        let server = LocalRangeHTTPServer(payload: payload)
+        let source = try server.start()
+        defer { server.stop() }
+        let storage = SharedModelStorage(
+            containerURL: root.appendingPathComponent("group"), clientIdentifier: "app")
+        let manager = HuggingFaceModelAssetManager(
+            applicationSupportDirectory: root.appendingPathComponent("private"),
+            sharedStorage: shared ? storage : nil)
+        let drafterSource = source.deletingLastPathComponent().appendingPathComponent(
+            "drafter.gguf")
+        let projector = LanguageModelProjectorAsset(
+            repositoryID: "test/repo", fileName: "mmproj.gguf",
+            downloadURL: source.deletingLastPathComponent().appendingPathComponent("mmproj.gguf"))
+        func model(updated: Bool) -> ModelAsset {
+            ModelAsset(
+                id: "size-change", displayName: "Model", quantization: "Q4", fileName: "model.gguf",
+                downloadURL: source, expectedFileSizeBytes: updated && component == "model" ? 5 : 4,
+                expectedProjectorFileSizeBytes: updated && component == "projector" ? 5 : 4,
+                speculativeDrafter: .init(
+                    type: .mtp, fileName: "drafter.gguf", downloadURL: drafterSource,
+                    expectedFileSizeBytes: updated && component == "drafter" ? 5 : 4),
+                multimodalProjector: projector)
+        }
+        let original = model(updated: false)
+        let targets = [
+            "model": await manager.localModelURL(for: original),
+            "drafter": await manager.localSpeculativeDrafterURL(for: original.speculativeDrafter!),
+            "projector": await manager.localMultimodalProjectorURL(for: projector),
+        ]
+        let sources = [
+            "model": source, "drafter": drafterSource, "projector": projector.downloadURL,
+        ]
+        let oldBytes = Data([1, 2, 3, 4])
+        for (name, target) in targets {
+            if shared {
+                try await storage.download(
+                    source: sources[name]!,
+                    legacyURL: root.appendingPathComponent("missing/\(name)"),
+                    target: target, expectedSize: 4
+                ) { try oldBytes.write(to: $0) }
+            } else {
+                try FileManager.default.createDirectory(
+                    at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try oldBytes.write(to: target)
+            }
+        }
+        #expect(await manager.status(for: original).isReady)
+        let updated = model(updated: true)
+        let status = await manager.status(for: updated)
+        #expect(status.isReady == (component == "projector"))
+        if component == "projector" { #expect(status.multimodalProjectorURL == nil) }
+        try await manager.downloadLanguageModel(updated) { _ in }
+        let repaired = await manager.status(for: updated)
+        #expect(repaired.isReady)
+        #expect(repaired.multimodalProjectorURL != nil)
+        #expect(repaired.speculativeDrafterURL != nil)
+        for (name, target) in targets {
+            #expect(try Data(contentsOf: target) == (name == component ? payload : oldBytes))
+        }
+        #expect(server.getRequestCount == 1)
+        try await manager.downloadLanguageModel(updated) { _ in }
+        #expect(server.getRequestCount == 1)
+    }
+
+    @Test(arguments: [false, true])
+    func failedSizeReplacementPreservesPreviousBytes(shared: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let server = LocalRangeHTTPServer(payload: Data([5, 4, 3, 2, 1]))
+        let source = try server.start()
+        defer { server.stop() }
+        let storage = SharedModelStorage(
+            containerURL: root.appendingPathComponent("group"), clientIdentifier: "app")
+        let manager = HuggingFaceModelAssetManager(
+            applicationSupportDirectory: root.appendingPathComponent("private"),
+            sharedStorage: shared ? storage : nil)
+        let model = Self.makeAsset(url: source, byteCount: 6)
+        let target = await manager.localModelURL(for: model)
+        let oldBytes = Data([1, 2, 3, 4])
+        if shared {
+            try await storage.download(
+                source: source, legacyURL: root.appendingPathComponent("missing"), target: target,
+                expectedSize: 4
+            ) { try oldBytes.write(to: $0) }
+        } else {
+            try FileManager.default.createDirectory(
+                at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try oldBytes.write(to: target)
+        }
+        await #expect(throws: ModelAssetError.fileSizeMismatch) {
+            try await manager.downloadLanguageModel(model) { _ in }
+        }
+        #expect(try Data(contentsOf: target) == oldBytes)
+        #expect(!(await manager.status(for: model).isReady))
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func filesShareTenTransferSlotsAndCancellationReturnsThem() async throws {
+        let payload = Data(repeating: 42, count: 128 * 1024)
+        let server = LocalRangeHTTPServer(payload: payload)
+        server.holdsGetResponses = true
+        let (requests, signal) = AsyncStream<Void>.makeStream()
+        server.onGetRequest = { signal.yield(()) }
+        let url = try server.start()
+        defer {
+            server.stop()
+            signal.finish()
+        }
+        let (manager, root) = Self.makeManager()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let originalMinimum = HuggingFaceModelAssetManager.parallelDownloadMinimumBytes
+        HuggingFaceModelAssetManager.parallelDownloadMinimumBytes = Int64(payload.count)
+        defer { HuggingFaceModelAssetManager.parallelDownloadMinimumBytes = originalMinimum }
+        // Each file gets two ranges. Ten slots must be filled across multiple files,
+        // with the remaining ranges waiting instead of starting extra connections.
+        let downloads = (0..<6).map { index in
+            Task {
+                try await manager.downloadFile(
+                    from: url.deletingLastPathComponent().appendingPathComponent("\(index).bin"),
+                    to: root.appendingPathComponent("encoder/\(index).bin"),
+                    expectedFileSizeBytes: Int64(payload.count)
+                ) { _ in }
+            }
+        }
+        var count = 0
+        for await _ in requests {
+            count += 1
+            if count == 10 { break }
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(server.getRequestCount == 10)
+        #expect(server.requestedPathCount >= 5)
+        downloads.forEach { $0.cancel() }
+        for task in downloads {
+            do {
+                try await task.value
+                Issue.record("Expected cancellation")
+            } catch {}
+        }
+        let next = LocalRangeHTTPServer(payload: payload)
+        let nextURL = try next.start()
+        defer { next.stop() }
+        let target = root.appendingPathComponent("next/weights.bin")
+        try await manager.downloadFile(
+            from: nextURL, to: target,
+            expectedFileSizeBytes: Int64(payload.count)
+        ) { _ in }
+        #expect(try Data(contentsOf: target) == payload)
+        #expect(next.rangeRequestCount == 2)
+    }
+
+    @Test func genericDownloadValidatesBeforeReplacingAndReusesCompletedFiles() async throws {
+        let payload = Data(repeating: 19, count: 4096)
+        let server = LocalRangeHTTPServer(payload: payload)
+        let url = try server.start()
+        defer { server.stop() }
+        let (manager, root) = Self.makeManager()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let target = root.appendingPathComponent("tokenizer.json")
+        let previous = Data("old asset".utf8)
+        try previous.write(to: target)
+        do {
+            try await manager.downloadFile(
+                from: url, to: target,
+                expectedFileSizeBytes: 123
+            ) { _ in }
+            Issue.record("Expected size validation failure")
+        } catch ModelAssetError.fileSizeMismatch {}
+        #expect(try Data(contentsOf: target) == previous)
+        try await manager.downloadFile(
+            from: url, to: target,
+            expectedFileSizeBytes: Int64(payload.count)
+        ) { _ in }
+        #expect(try Data(contentsOf: target) == payload)
+        let requests = server.getRequestCount
+        try await manager.downloadFile(
+            from: url, to: target,
+            expectedFileSizeBytes: Int64(payload.count)
+        ) { _ in }
+        #expect(server.getRequestCount == requests)
+        #expect(
+            try FileManager.default.contentsOfDirectory(atPath: root.path) == ["tokenizer.json"])
+    }
+
+    private static func makePayload(_ byteCount: Int) -> Data {
+        var generator = SystemRandomNumberGenerator()
+        var payload = Data(capacity: byteCount)
+        while payload.count < byteCount {
+            var value = UInt32.random(in: 0...UInt32.max, using: &generator)
+            withUnsafeBytes(of: &value) { payload.append(contentsOf: $0) }
+        }
+        return payload.prefix(byteCount)
+    }
+
+    private static func makeManager() -> (HuggingFaceModelAssetManager, URL) {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CompendiumTests-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        return (HuggingFaceModelAssetManager(catalog: [], applicationSupportDirectory: root), root)
+    }
+
+    private static func makeAsset(url: URL, byteCount: Int) -> ModelAsset {
+        ModelAsset(
+            id: "download_test_model",
+            displayName: "Download Test",
+            quantization: "Q4_K_M",
+            fileName: "download-test.gguf",
+            downloadURL: url,
+            expectedFileSizeBytes: Int64(byteCount),
+            detail: "",
+            isCustom: true
+        )
+    }
+
+    @Test func parallelChunkedDownloadReassemblesFileCorrectly() async throws {
+        let payload = Self.makePayload(1024 * 1024)
+        let server = LocalRangeHTTPServer(payload: payload)
+        let url = try server.start()
+        defer { server.stop() }
+
+        let (manager, root) = Self.makeManager()
+        let originalMinimum = HuggingFaceModelAssetManager.parallelDownloadMinimumBytes
+        let originalChunkCount = HuggingFaceModelAssetManager.parallelDownloadChunkCount
+        HuggingFaceModelAssetManager.parallelDownloadMinimumBytes = 512 * 1024
+        HuggingFaceModelAssetManager.parallelDownloadChunkCount = 3
+        defer {
+            HuggingFaceModelAssetManager.parallelDownloadMinimumBytes = originalMinimum
+            HuggingFaceModelAssetManager.parallelDownloadChunkCount = originalChunkCount
+        }
+
+        let asset = Self.makeAsset(url: url, byteCount: payload.count)
+        try await manager.downloadLanguageModel(asset) { _ in }
+
+        #expect(server.rangeRequestCount >= 2)
+        #expect(!server.sentAuthorization)
+        let downloaded = try Data(
+            contentsOf: root.appendingPathComponent("Models").appendingPathComponent(
+                "download-test.gguf")
+        )
+        #expect(downloaded == payload)
+    }
+
+    @Test func downloadFallsBackToSingleStreamWhenServerIgnoresRanges() async throws {
+        let payload = Self.makePayload(768 * 1024)
+        let server = LocalRangeHTTPServer(payload: payload)
+        server.honorsRanges = false
+        let url = try server.start()
+        defer { server.stop() }
+
+        let (manager, root) = Self.makeManager()
+        let originalMinimum = HuggingFaceModelAssetManager.parallelDownloadMinimumBytes
+        let originalChunkCount = HuggingFaceModelAssetManager.parallelDownloadChunkCount
+        HuggingFaceModelAssetManager.parallelDownloadMinimumBytes = 512 * 1024
+        HuggingFaceModelAssetManager.parallelDownloadChunkCount = 3
+        defer {
+            HuggingFaceModelAssetManager.parallelDownloadMinimumBytes = originalMinimum
+            HuggingFaceModelAssetManager.parallelDownloadChunkCount = originalChunkCount
+        }
+
+        let asset = Self.makeAsset(url: url, byteCount: payload.count)
+        try await manager.downloadLanguageModel(asset) { _ in }
+
+        let downloaded = try Data(
+            contentsOf: root.appendingPathComponent("Models").appendingPathComponent(
+                "download-test.gguf")
+        )
+        #expect(downloaded == payload)
+    }
+
+    @Test func smallFileDownloadsViaSingleStream() async throws {
+        let payload = Self.makePayload(256 * 1024)
+        let server = LocalRangeHTTPServer(payload: payload)
+        let url = try server.start()
+        defer { server.stop() }
+
+        let (manager, root) = Self.makeManager()
+        let originalMinimum = HuggingFaceModelAssetManager.parallelDownloadMinimumBytes
+        HuggingFaceModelAssetManager.parallelDownloadMinimumBytes = 512 * 1024
+        defer {
+            HuggingFaceModelAssetManager.parallelDownloadMinimumBytes = originalMinimum
+        }
+
+        let asset = Self.makeAsset(url: url, byteCount: payload.count)
+        try await manager.downloadLanguageModel(asset) { _ in }
+
+        let downloaded = try Data(
+            contentsOf: root.appendingPathComponent("Models").appendingPathComponent(
+                "download-test.gguf")
+        )
+        #expect(downloaded == payload)
+    }
+
+    @Test(arguments: [true, false])
+    func cancellationDuringHeadProbeNeverStartsDownload(advertisesRanges: Bool) async throws {
+        let server = LocalRangeHTTPServer(payload: Data(repeating: 7, count: 1024))
+        server.advertisesRanges = advertisesRanges
+        server.holdsHeadResponses = true
+        let (heads, signalHead) = AsyncStream<Void>.makeStream()
+        server.onHeadRequest = { signalHead.yield(()) }
+        let url = try server.start()
+        defer {
+            server.stop()
+            signalHead.finish()
+        }
+        let (manager, root) = Self.makeManager()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let asset = Self.makeAsset(url: url, byteCount: server.payload.count)
+        let download = Task { try await manager.downloadLanguageModel(asset) { _ in } }
+        for await _ in heads { break }
+        await manager.cancelLanguageModelDownload(asset)
+        do {
+            try await download.value
+            Issue.record("Expected cancellation during HEAD")
+        } catch ModelAssetError.cancelled {
+        }
+        #expect(server.getRequestCount == 0)
+        #expect(!server.sentAuthorization)
+        let target = await manager.localModelURL(for: asset)
+        #expect(!FileManager.default.fileExists(atPath: target.path))
+    }
+
+    @Test func rangeWriteFailureIsReportedAsAnError() async throws {
+        let server = LocalRangeHTTPServer(payload: Data(repeating: 7, count: 1024))
+        let url = try server.start()
+        defer { server.stop() }
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data().write(to: path)
+        defer { try? FileManager.default.removeItem(at: path) }
+        // A read-only descriptor forces the same throwing write path as a disk
+        // error without requiring the test machine to run out of space.
+        let handle = try FileHandle(forReadingFrom: path)
+        defer { try? handle.close() }
+        let delegate = ChunkDownloadDelegate(fileHandle: handle, expectedLength: 1024) { _ in }
+        let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        var request = URLRequest(url: url)
+        request.setValue("bytes=0-1023", forHTTPHeaderField: "Range")
+        do {
+            _ = try await delegate.run(request, in: session)
+            Issue.record("Expected file-write failure")
+        } catch {
+            #expect((error as NSError).domain == NSCocoaErrorDomain)
+        }
+        #expect(try Data(contentsOf: path).isEmpty)
+    }
+
+    @Test(arguments: [true, false])
+    func cancellingTheCallerCancelsActiveDownloads(advertisesRanges: Bool) async throws {
+        let server = LocalRangeHTTPServer(payload: Data(repeating: 7, count: 1024))
+        server.advertisesRanges = advertisesRanges
+        server.holdsGetResponses = true
+        let (gets, signalGet) = AsyncStream<Void>.makeStream()
+        server.onGetRequest = { signalGet.yield(()) }
+        let url = try server.start()
+        defer {
+            server.stop()
+            signalGet.finish()
+        }
+        let (manager, root) = Self.makeManager()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let originalMinimum = HuggingFaceModelAssetManager.parallelDownloadMinimumBytes
+        HuggingFaceModelAssetManager.parallelDownloadMinimumBytes = 1
+        defer { HuggingFaceModelAssetManager.parallelDownloadMinimumBytes = originalMinimum }
+        let asset = Self.makeAsset(url: url, byteCount: server.payload.count)
+        let download = Task { try await manager.downloadLanguageModel(asset) { _ in } }
+        for await _ in gets { break }
+        download.cancel()
+        do {
+            try await download.value
+            Issue.record("Expected cancellation of active downloads")
+        } catch ModelAssetError.cancelled {
+        }
+        let target = await manager.localModelURL(for: asset)
+        #expect(!FileManager.default.fileExists(atPath: target.path))
+    }
+
+    @Test func rangeCancellationWaitsForTheActiveDelegateCallback() async throws {
+        let server = LocalRangeHTTPServer(payload: Data(repeating: 7, count: 1024 * 1024))
+        let url = try server.start()
+        defer { server.stop() }
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data().write(to: path)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let handle = try FileHandle(forWritingTo: path)
+        defer { try? handle.close() }
+        let releaseCallback = DispatchSemaphore(value: 0)
+        let (writes, signalWrite) = AsyncStream<Void>.makeStream()
+        defer {
+            releaseCallback.signal()
+            signalWrite.finish()
+        }
+        let delegate = ChunkDownloadDelegate(
+            fileHandle: handle, expectedLength: Int64(server.payload.count)
+        ) { _ in
+            signalWrite.yield(())
+            _ = releaseCallback.wait(timeout: .now() + 10)
+        }
+        let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        var request = URLRequest(url: url)
+        request.setValue("bytes=0-\(server.payload.count - 1)", forHTTPHeaderField: "Range")
+        var completed = false
+        let download = Task {
+            defer { completed = true }
+            return try await delegate.run(request, in: session)
+        }
+        for await _ in writes { break }
+        download.cancel()
+        // Allow the awaiting task to resume if cancellation incorrectly finishes
+        // before the still-blocked delegate callback drains.
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(!completed)
+        releaseCallback.signal()
+        do {
+            _ = try await download.value
+            Issue.record("Expected range cancellation")
+        } catch ModelAssetError.cancelled {
+        }
+        #expect(completed)
+    }
+}
