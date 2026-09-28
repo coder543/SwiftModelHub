@@ -1,6 +1,6 @@
 # SwiftModelHub
 
-Pure Swift Hugging Face downloads and shared model storage for Apple apps.
+Hugging Face downloads and shared model storage for Swift apps.
 No inference engine, llama.cpp, native binary targets, or model weights.
 
 Requires Swift 6.2, macOS 26.4+ or iOS 16.4+. Add the `SwiftModelHub` library
@@ -63,9 +63,11 @@ cannot invent a trusted digest.
 
 Pass `sharedStorage: SharedModelStorage(appGroupIdentifier:clientIdentifier:)` to the
 asset manager. Every participating app needs the same App Group entitlement and its
-own stable client identifier (normally its bundle identifier). Lexeme and Compendium
-use `group.zeropascals.Models`; register that group for both App IDs and regenerate
-their provisioning profiles, or let Xcode automatic signing do so.
+own stable client identifier (normally its bundle identifier). The invoking apps
+choose and register their own App Group; the library contains no fixed identifier.
+Omit `sharedStorage` to use only the supplied application-support directory.
+For example, two entitled apps can pass their own `group.com.example.Models`
+identifier and distinct client identifiers. No particular publisher or app is required.
 
 The original application-support directory remains the migration source. Status and
 discovery calls migrate existing downloads after matching their SHA-256 against the
@@ -74,7 +76,7 @@ stay in place; a requested revision is downloaded if its provenance cannot be es
 Local files can migrate without remote metadata. Each app retains a hard link, so removing
 a model in one app preserves the other app's copy. Concurrent requests for the same source
 URL share one download through process locks. Identical file contents occupy one shared blob;
-different source revisions remain distinct. Use matching pinned URLs in both catalogs
+different source revisions remain distinct. Use the same resolved snapshot URLs in both catalogs
 to reuse downloads without fetching them again.
 
 This shares downloaded model assets, not selections, conversations, loaded models, or

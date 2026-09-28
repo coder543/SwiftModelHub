@@ -477,6 +477,6 @@ private final class ModelStorageFileLock: @unchecked Sendable {
 public enum SharedModelStorageError: LocalizedError {
     case unavailable
     public var errorDescription: String? {
-        "Shared model storage is unavailable. Install a build signed with the Models App Group enabled."
+        "Shared model storage is unavailable. Check the app's configured App Group identifier and signing entitlement."
     }
 }
