@@ -100,3 +100,14 @@ checksum manifests are unnecessary.
 
 GitHub: `git@github.com:coder543/SwiftModelHub.git` (private).
 Forgejo: `forgejo:coder543/SwiftModelHub.git`.
+
+`HuggingFaceModelUpdates` compares an installed bundle (or selected paths within
+a repository prefix) to the checksums of one current `main` snapshot. It ignores
+documentation and license files, caches local content digests, and reports the
+changed runtime paths. Checking never downloads weights or changes installed
+files. Explicit model updates can use the existing verified staging downloader.
+A locally qualified unpublished bundle may carry `.hf-local-evaluation.json`
+with `repository`, `prefix`, and `upstreamRuntimeFiles` (`path: "size:digest"`).
+That local receipt suppresses replacing the evaluation with its older published
+baseline, until the published runtime inventory changes. It is not intended for
+publication and does not bypass download verification.
