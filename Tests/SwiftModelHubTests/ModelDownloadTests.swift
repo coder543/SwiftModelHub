@@ -15,13 +15,15 @@ import Testing
 @testable import SwiftModelHub
 
 /// Minimal HTTP server serving one fixed payload with optional Range support.
-private final class LocalRangeHTTPServer: @unchecked Sendable {
+final class LocalRangeHTTPServer: @unchecked Sendable {
     let payload: Data
     /// Sent in the HEAD response; when false the manager never attempts parallel chunks.
     var advertisesRanges = true
     /// When false, GET requests answer a full 200 body even for Range requests.
     var honorsRanges = true
     var reportsNotFound = false
+    var fullBodyStatus = 200
+    var corruptRangeHeaders = false
     var holdsHeadResponses = false
     var onHeadRequest: (@Sendable () -> Void)?
     var holdsGetResponses = false
@@ -165,7 +167,7 @@ private final class LocalRangeHTTPServer: @unchecked Sendable {
                 let slice = payload.subdata(
                     in: Range(uncheckedBounds: (Int(start), Int(clampedEnd) + 1)))
                 let extra =
-                    "Accept-Ranges: bytes\r\nContent-Range: bytes \(start)-\(clampedEnd)/\(payload.count)\r\n"
+                    "Accept-Ranges: bytes\r\nContent-Range: bytes \(start)-\(clampedEnd)/\(payload.count + (corruptRangeHeaders ? 1 : 0))\r\n"
                 send(
                     slice, status: "206 Partial Content", contentLength: slice.count,
                     extraHeaders: extra)
@@ -175,8 +177,14 @@ private final class LocalRangeHTTPServer: @unchecked Sendable {
             return
         }
 
-        let acceptRanges = advertisesRanges ? "Accept-Ranges: bytes\r\n" : ""
-        send(payload, status: "200 OK", contentLength: payload.count, extraHeaders: acceptRanges)
+        var extra = advertisesRanges ? "Accept-Ranges: bytes\r\n" : ""
+        if fullBodyStatus == 206 {
+            extra += "Content-Range: bytes 0-\(payload.count - 1)/\(payload.count)\r\n"
+        }
+        send(
+            payload,
+            status: "\(fullBodyStatus) \(HTTPURLResponse.localizedString(forStatusCode: fullBodyStatus))",
+            contentLength: payload.count, extraHeaders: extra)
     }
 
     private static func sendInChunks(

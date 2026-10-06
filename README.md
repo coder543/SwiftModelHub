@@ -59,6 +59,36 @@ For other sources, an explicit `expectedSHA256` can provide verification.
 Non-Hub URLs without an explicit checksum retain size validation; the library
 cannot invent a trusted digest.
 
+### Background bundle downloads
+
+`HuggingFaceSnapshot.resolve(repository:prefix:)` resolves latest `main` once
+and returns immutable download URLs, sizes and available LFS SHA-256 digests.
+Use it to select one distribution from a repository that contains several.
+
+`BackgroundModelFileDownloads` supports durable single-file transfers on iOS
+and watchOS. The app supplies a stable URLSession identifier, transfer directory
+and optional App Group identifier. It retains transfer state across launches,
+verifies the supplied digest before reporting `.ready`, and rechecks reused
+files after relaunch. Call `resume()` to reconnect to transfers and wire the
+platform's background URLSession event handler to `waitForBackgroundEvents()`.
+The library does not choose an app group, model catalog or installation path.
+Files of at least 128 MiB use concurrent background ranges when the server
+advertises range support and the expected size matches. As with foreground
+downloads, a file receives two to ten ranges, with ten active requests shared
+across files. Smaller files and servers without range support use one request.
+Completed ranges survive relaunch; reassembly uses bounded buffers with a
+per-block autorelease pool so bridged file buffers do not accumulate. The
+complete file must match its SHA-256. Servers that ignore Range fall back to
+their full-file response. Resumed HTTP 206 responses retain full verification.
+Failed responses report the HTTP status and host without exposing signed CDN URLs;
+transport failures include the underlying error domain, code and received byte count.
+
+`ModelBundleArchive.install(at:into:maximumBytes:validate:)` extracts uncompressed
+USTAR bundles with bounded buffers. It rejects unsafe paths, links, malformed
+headers and oversized archives, validates the staged bundle, then replaces only
+the selected destination. Failed validation or cancellation before publication
+preserves the installed bundle. Model semantics remain the caller's responsibility.
+
 ### Sharing downloaded models between apps
 
 Pass `sharedStorage: SharedModelStorage(appGroupIdentifier:clientIdentifier:)` to the
