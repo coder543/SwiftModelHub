@@ -101,12 +101,12 @@ public actor HuggingFaceModelAssetManager {
         let url = localModelURL(for: model)
         let drafterURL = cachedSpeculativeDrafterURL(for: model)
         let hasRequiredDrafter = model.enabledSpeculativeDrafter == nil || drafterURL != nil
-        if complete(url, expectedSize: model.expectedFileSizeBytes), hasRequiredDrafter {
+        if complete(url, expectedSize: model.expectedFileSizeBytes) {
             try? markExcludedFromBackup(url.deletingLastPathComponent())
             try? markExcludedFromBackup(url)
             return ModelDownloadStatus(
                 model: model,
-                state: .cached(url),
+                state: hasRequiredDrafter ? .cached(url) : .needsUpdate(url),
                 multimodalProjectorURL: cachedMultimodalProjectorURL(for: model),
                 speculativeDrafterURL: drafterURL
             )

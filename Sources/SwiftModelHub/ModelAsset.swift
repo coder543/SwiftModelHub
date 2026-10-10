@@ -98,6 +98,7 @@ public struct ModelAsset: Identifiable, Hashable, Sendable {
 public struct ModelDownloadStatus: Identifiable, Equatable, Sendable {
     public enum State: Equatable, Sendable {
         case missing
+        case needsUpdate(URL)
         case cached(URL)
     }
     public let model: ModelAsset

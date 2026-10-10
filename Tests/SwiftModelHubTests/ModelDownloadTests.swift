@@ -183,7 +183,8 @@ final class LocalRangeHTTPServer: @unchecked Sendable {
         }
         send(
             payload,
-            status: "\(fullBodyStatus) \(HTTPURLResponse.localizedString(forStatusCode: fullBodyStatus))",
+            status:
+                "\(fullBodyStatus) \(HTTPURLResponse.localizedString(forStatusCode: fullBodyStatus))",
             contentLength: payload.count, extraHeaders: extra)
     }
 
@@ -212,6 +213,49 @@ final class LocalRangeHTTPServer: @unchecked Sendable {
 @Suite(.serialized)
 @MainActor
 struct HuggingFaceModelDownloadTests {
+    @Test(arguments: [false, true])
+    func missingDrafterNeedsUpdateWithoutRedownloadingTarget(shared: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let payload = Data([1, 2, 3, 4])
+        let server = LocalRangeHTTPServer(payload: payload)
+        let source = try server.start()
+        defer { server.stop() }
+        let storage = SharedModelStorage(
+            containerURL: root.appendingPathComponent("group"), clientIdentifier: "app")
+        let manager = HuggingFaceModelAssetManager(
+            applicationSupportDirectory: root.appendingPathComponent("private"),
+            sharedStorage: shared ? storage : nil)
+        let model = ModelAsset(
+            id: "missing-drafter", displayName: "Model", quantization: "Q4", fileName: "model.gguf",
+            downloadURL: source, expectedFileSizeBytes: 4,
+            speculativeDrafter: .init(
+                type: .mtp, fileName: "drafter.gguf",
+                downloadURL: source.deletingLastPathComponent().appendingPathComponent(
+                    "drafter.gguf"),
+                expectedFileSizeBytes: 4))
+        let target = await manager.localModelURL(for: model)
+        if shared {
+            try await storage.download(
+                source: source, legacyURL: root.appendingPathComponent("missing"), target: target,
+                expectedSize: 4
+            ) { try payload.write(to: $0) }
+        } else {
+            try FileManager.default.createDirectory(
+                at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try payload.write(to: target)
+        }
+        let before = await manager.status(for: model)
+        #expect(before.state == .needsUpdate(target))
+        #expect(!before.isReady)
+        #expect(try Data(contentsOf: target) == payload)
+        try await manager.downloadLanguageModel(model) { _ in }
+        #expect(await manager.status(for: model).isReady)
+        #expect(server.getRequestCount == 1)
+        #expect(server.requestedPathCount == 1)
+        #expect(try Data(contentsOf: target) == payload)
+    }
+
     @Test(arguments: ["single", "parallel", "fallback"])
     func checksumRejectsCorruptTransfersAndRepairsSameSizeReuse(transport: String) async throws {
         let payload = Data(repeating: 19, count: 768 * 1024)
