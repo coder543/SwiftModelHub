@@ -3,6 +3,7 @@ import Foundation
 public nonisolated enum LanguageModelDrafterType: String, Hashable, Codable, Sendable {
     case mtp
     case dspark
+    case dflash
 }
 
 public struct ModelAsset: Identifiable, Hashable, Sendable {
