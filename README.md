@@ -40,10 +40,10 @@ an incomplete range download. No Hugging Face token is read or sent. Discovery d
 delete existing model files. `cancelLanguageModelDownload`, `deleteLanguageModel`, `status`,
 and `discoveredLocalModels` cover lifecycle operations.
 
-For Core ML bundles or other non-GGUF assets, call `downloadFile(from:to:expectedFileSizeBytes:progress:)`
+For Core ML bundles or other non-GGUF assets, call `downloadFile(from:to:progress:)`
 concurrently for each file, using the same manager. The caller owns repository file listing,
 revision selection, and bundle layout. The downloader creates parent directories, reuses
-files matching the supplied size and checksum, and validates downloads before replacing their destinations.
+files matching the checksum obtained from HF, and validates downloads before replacing their destinations.
 Cancel the calling task to cancel a file's active and queued transfers.
 
 All Hugging Face resolve downloads verify the Hub's SHA-256 for LFS/Xet files,
@@ -54,11 +54,6 @@ single-stream transfers, including reuse of completed files. Hashing uses
 bounded buffers and cancellation checks. A mismatch preserves the existing
 destination and discards only the failed staging transfer.
 
-Callers do not need publisher checksum manifests for Hugging Face downloads.
-For other sources, an explicit `expectedSHA256` can provide verification.
-Non-Hub URLs without an explicit checksum retain size validation; the library
-cannot invent a trusted digest.
-
 ### Background bundle downloads
 
 `HuggingFaceSnapshot.resolve(repository:prefix:)` resolves latest `main` once
@@ -68,12 +63,12 @@ Use it to select one distribution from a repository that contains several.
 `BackgroundModelFileDownloads` supports durable single-file transfers on iOS
 and watchOS. The app supplies a stable URLSession identifier, transfer directory
 and optional App Group identifier. It retains transfer state across launches,
-verifies the supplied digest before reporting `.ready`, and rechecks reused
+obtains the digest from HF before reporting `.ready`, and rechecks reused
 files after relaunch. Call `resume()` to reconnect to transfers and wire the
 platform's background URLSession event handler to `waitForBackgroundEvents()`.
 The library does not choose an app group, model catalog or installation path.
 Files of at least 128 MiB use concurrent background ranges when the server
-advertises range support and the expected size matches. As with foreground
+advertises range support and reports the length. As with foreground
 downloads, a file receives two to ten ranges, with ten active requests shared
 across files. Smaller files and servers without range support use one request.
 Completed ranges survive relaunch; reassembly uses bounded buffers with a

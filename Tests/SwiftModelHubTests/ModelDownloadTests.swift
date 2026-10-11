@@ -28,6 +28,7 @@ final class LocalRangeHTTPServer: @unchecked Sendable {
     var onHeadRequest: (@Sendable () -> Void)?
     var holdsGetResponses = false
     var onGetRequest: (@Sendable () -> Void)?
+    var etag: String?
 
     private let queue = DispatchQueue(label: "CompendiumTests.LocalRangeHTTPServer")
     private var listener: NWListener?
@@ -35,11 +36,13 @@ final class LocalRangeHTTPServer: @unchecked Sendable {
     private(set) var port: UInt16 = 0
     private var receivedRangeRequests = 0
     private var receivedGetRequests = 0
+    private var receivedHeadRequests = 0
     private var receivedAuthorization = false
     private var receivedPaths: Set<String> = []
     var requestedPathCount: Int { queue.sync { receivedPaths.count } }
     var rangeRequestCount: Int { queue.sync { receivedRangeRequests } }
     var getRequestCount: Int { queue.sync { receivedGetRequests } }
+    var headRequestCount: Int { queue.sync { receivedHeadRequests } }
     var sentAuthorization: Bool { queue.sync { receivedAuthorization } }
 
     init(payload: Data) {
@@ -144,9 +147,12 @@ final class LocalRangeHTTPServer: @unchecked Sendable {
             return
         }
         if method == "HEAD" {
+            receivedHeadRequests += 1
             onHeadRequest?()
             if holdsHeadResponses { return }
-            let acceptRanges = advertisesRanges ? "Accept-Ranges: bytes\r\n" : ""
+            let acceptRanges =
+                (advertisesRanges ? "Accept-Ranges: bytes\r\n" : "")
+                + (etag.map { "ETag: \"\($0)\"\r\n" } ?? "")
             send(Data(), status: "200 OK", contentLength: payload.count, extraHeaders: acceptRanges)
             return
         }
@@ -214,6 +220,102 @@ final class LocalRangeHTTPServer: @unchecked Sendable {
 @MainActor
 struct HuggingFaceModelDownloadTests {
     @Test(arguments: [false, true])
+    func catalogEstimatesNeverRejectVerifiedModelsOrCompanions(shared: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let payload = Data([1, 2, 3, 4, 5])
+        let server = LocalRangeHTTPServer(payload: payload)
+        server.etag = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let source = try server.start()
+        defer { server.stop() }
+        let storage = SharedModelStorage(
+            containerURL: root.appendingPathComponent("group"), clientIdentifier: "app")
+        let manager = HuggingFaceModelAssetManager(
+            applicationSupportDirectory: root.appendingPathComponent("private"),
+            sharedStorage: shared ? storage : nil,
+            metadataResolver: { url in
+                var request = URLRequest(url: url)
+                request.httpMethod = "HEAD"
+                let (_, response) = try await URLSession.shared.data(for: request)
+                return try ModelFileMetadata.fromHuggingFace(response as! HTTPURLResponse)
+            })
+        let model = ModelAsset(
+            id: "stale", displayName: "Stale estimates", quantization: "Test",
+            fileName: "model.gguf", downloadURL: source, expectedFileSizeBytes: 1,
+            expectedProjectorFileSizeBytes: 99,
+            speculativeDrafter: .init(
+                type: .mtp, fileName: "draft.gguf",
+                downloadURL: source.deletingLastPathComponent().appendingPathComponent(
+                    "draft.gguf"),
+                expectedFileSizeBytes: 123),
+            multimodalProjector: .init(
+                repositoryID: "test/repo", fileName: "mmproj.gguf",
+                downloadURL: source.deletingLastPathComponent().appendingPathComponent(
+                    "mmproj.gguf")))
+        var updates: [ModelDownloadProgress] = []
+        try await manager.downloadLanguageModel(model) { updates.append($0) }
+        let status = await manager.status(for: model)
+        #expect(status.isReady)
+        #expect(status.multimodalProjectorURL != nil)
+        #expect(status.speculativeDrafterURL != nil)
+        #expect(server.getRequestCount == 3)
+        #expect(
+            server.headRequestCount == 3,
+            "Checksum, progress, and range metadata must share one request per file")
+        #expect(updates.last == ModelDownloadProgress(bytesWritten: 15, totalBytes: 15))
+        let reopened = HuggingFaceModelAssetManager(
+            applicationSupportDirectory: root.appendingPathComponent("private"),
+            sharedStorage: shared ? storage : nil,
+            metadataResolver: { _ in throw URLError(.notConnectedToInternet) })
+        #expect(await reopened.status(for: model).isReady)
+        #expect(server.headRequestCount == 3)
+    }
+
+    @Test func reportedSizeNeverOverridesAValidChecksum() async throws {
+        let payload = Data([1, 2, 3, 4, 5])
+        let server = LocalRangeHTTPServer(payload: payload)
+        let source = try server.start()
+        defer { server.stop() }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = HuggingFaceModelAssetManager(
+            applicationSupportDirectory: root,
+            metadataResolver: { _ in
+                ModelFileMetadata(
+                    sizeBytes: 999,
+                    checksum: .sha256(
+                        SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()))
+            })
+        let target = root.appendingPathComponent("weights.gguf")
+        try await manager.downloadFile(from: source, to: target) { _ in }
+        #expect(try Data(contentsOf: target) == payload)
+    }
+
+    @Test(arguments: ["missing", "invalid"])
+    func missingOrInvalidHubChecksumRejectsBeforeTransferringPayload(kind: String) async throws {
+        let server = LocalRangeHTTPServer(payload: Data([1, 2, 3, 4]))
+        server.etag = kind == "invalid" ? "not-a-checksum" : nil
+        let source = try server.start()
+        defer { server.stop() }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = HuggingFaceModelAssetManager(
+            applicationSupportDirectory: root,
+            metadataResolver: { url in
+                var request = URLRequest(url: url)
+                request.httpMethod = "HEAD"
+                let (_, response) = try await URLSession.shared.data(for: request)
+                return try ModelFileMetadata.fromHuggingFace(response as! HTTPURLResponse)
+            })
+        let target = root.appendingPathComponent("weights.gguf")
+        await #expect(throws: ModelDownloadIntegrityError.missingChecksum) {
+            try await manager.downloadFile(from: source, to: target) { _ in }
+        }
+        #expect(server.getRequestCount == 0)
+        #expect(!FileManager.default.fileExists(atPath: target.path))
+    }
+
+    @Test(arguments: [false, true])
     func missingDrafterNeedsUpdateWithoutRedownloadingTarget(shared: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -237,8 +339,7 @@ struct HuggingFaceModelDownloadTests {
         let target = await manager.localModelURL(for: model)
         if shared {
             try await storage.download(
-                source: source, legacyURL: root.appendingPathComponent("missing"), target: target,
-                expectedSize: 4
+                source: source, legacyURL: root.appendingPathComponent("missing"), target: target
             ) { try payload.write(to: $0) }
         } else {
             try FileManager.default.createDirectory(
@@ -265,7 +366,13 @@ struct HuggingFaceModelDownloadTests {
         server.honorsRanges = transport != "fallback"
         let url = try server.start()
         defer { server.stop() }
-        let (manager, root) = Self.makeManager()
+        let (_, root) = Self.makeManager()
+        let manager = HuggingFaceModelAssetManager(
+            applicationSupportDirectory: root,
+            checksumResolver: { _ in .sha256(digest) })
+        let rejectingManager = HuggingFaceModelAssetManager(
+            applicationSupportDirectory: root,
+            checksumResolver: { _ in .sha256(String(repeating: "0", count: 64)) })
         defer { try? FileManager.default.removeItem(at: root) }
         let oldMinimum = HuggingFaceModelAssetManager.parallelDownloadMinimumBytes
         let oldCount = HuggingFaceModelAssetManager.parallelDownloadChunkCount
@@ -279,22 +386,19 @@ struct HuggingFaceModelDownloadTests {
         let old = Data(repeating: 42, count: payload.count)
         try old.write(to: target)
         await #expect(throws: ModelDownloadIntegrityError.self) {
-            try await manager.downloadFile(
-                from: url, to: target, expectedFileSizeBytes: Int64(payload.count),
-                expectedSHA256: String(repeating: "0", count: 64)
+            try await rejectingManager.downloadFile(
+                from: url, to: target
             ) { _ in }
         }
         #expect(try Data(contentsOf: target) == old)
         #expect(try FileManager.default.contentsOfDirectory(atPath: root.path) == ["weights.bin"])
         try await manager.downloadFile(
-            from: url, to: target, expectedFileSizeBytes: Int64(payload.count),
-            expectedSHA256: digest
+            from: url, to: target
         ) { _ in }
         #expect(try Data(contentsOf: target) == payload)
         let requests = server.getRequestCount
         try await manager.downloadFile(
-            from: url, to: target, expectedFileSizeBytes: Int64(payload.count),
-            expectedSHA256: digest
+            from: url, to: target
         ) { _ in }
         #expect(server.getRequestCount == requests)
         #expect(transport != "parallel" || server.rangeRequestCount >= 3)
@@ -365,12 +469,13 @@ struct HuggingFaceModelDownloadTests {
         #expect(try Data(contentsOf: target) == server.payload)
     }
     @Test(arguments: [false, true], ["model", "drafter", "projector"])
-    func changedExpectedSizeReplacesOnlyTheIncompleteAsset(shared: Bool, component: String)
+    func changedHubChecksumReplacesOnlyTheChangedAsset(shared: Bool, component: String)
         async throws
     {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let payload = Data([5, 4, 3, 2, 1])
+        let oldBytes = Data([1, 2, 3, 4])
         let server = LocalRangeHTTPServer(payload: payload)
         let source = try server.start()
         defer { server.stop() }
@@ -378,7 +483,17 @@ struct HuggingFaceModelDownloadTests {
             containerURL: root.appendingPathComponent("group"), clientIdentifier: "app")
         let manager = HuggingFaceModelAssetManager(
             applicationSupportDirectory: root.appendingPathComponent("private"),
-            sharedStorage: shared ? storage : nil)
+            sharedStorage: shared ? storage : nil,
+            metadataResolver: { source in
+                let changedName = component == "projector" ? "mmproj" : component
+                let bytes =
+                    source.deletingPathExtension().lastPathComponent == changedName
+                    ? payload : oldBytes
+                return ModelFileMetadata(
+                    sizeBytes: Int64(bytes.count),
+                    checksum: .sha256(
+                        SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()))
+            })
         let drafterSource = source.deletingLastPathComponent().appendingPathComponent(
             "drafter.gguf")
         let projector = LanguageModelProjectorAsset(
@@ -403,13 +518,12 @@ struct HuggingFaceModelDownloadTests {
         let sources = [
             "model": source, "drafter": drafterSource, "projector": projector.downloadURL,
         ]
-        let oldBytes = Data([1, 2, 3, 4])
         for (name, target) in targets {
             if shared {
                 try await storage.download(
                     source: sources[name]!,
                     legacyURL: root.appendingPathComponent("missing/\(name)"),
-                    target: target, expectedSize: 4
+                    target: target
                 ) { try oldBytes.write(to: $0) }
             } else {
                 try FileManager.default.createDirectory(
@@ -420,8 +534,9 @@ struct HuggingFaceModelDownloadTests {
         #expect(await manager.status(for: original).isReady)
         let updated = model(updated: true)
         let status = await manager.status(for: updated)
-        #expect(status.isReady == (component == "projector"))
-        if component == "projector" { #expect(status.multimodalProjectorURL == nil) }
+        // A changed catalog estimate never invalidates a previously published file.
+        #expect(status.isReady)
+        #expect(status.multimodalProjectorURL != nil)
         try await manager.downloadLanguageModel(updated) { _ in }
         let repaired = await manager.status(for: updated)
         #expect(repaired.isReady)
@@ -436,7 +551,7 @@ struct HuggingFaceModelDownloadTests {
     }
 
     @Test(arguments: [false, true])
-    func failedSizeReplacementPreservesPreviousBytes(shared: Bool) async throws {
+    func failedChecksumReplacementPreservesPreviousBytes(shared: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let server = LocalRangeHTTPServer(payload: Data([5, 4, 3, 2, 1]))
@@ -446,25 +561,25 @@ struct HuggingFaceModelDownloadTests {
             containerURL: root.appendingPathComponent("group"), clientIdentifier: "app")
         let manager = HuggingFaceModelAssetManager(
             applicationSupportDirectory: root.appendingPathComponent("private"),
-            sharedStorage: shared ? storage : nil)
+            sharedStorage: shared ? storage : nil,
+            checksumResolver: { _ in .sha256(String(repeating: "0", count: 64)) })
         let model = Self.makeAsset(url: source, byteCount: 6)
         let target = await manager.localModelURL(for: model)
         let oldBytes = Data([1, 2, 3, 4])
         if shared {
             try await storage.download(
-                source: source, legacyURL: root.appendingPathComponent("missing"), target: target,
-                expectedSize: 4
+                source: source, legacyURL: root.appendingPathComponent("missing"), target: target
             ) { try oldBytes.write(to: $0) }
         } else {
             try FileManager.default.createDirectory(
                 at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             try oldBytes.write(to: target)
         }
-        await #expect(throws: ModelAssetError.fileSizeMismatch) {
+        await #expect(throws: ModelDownloadIntegrityError.self) {
             try await manager.downloadLanguageModel(model) { _ in }
         }
         #expect(try Data(contentsOf: target) == oldBytes)
-        #expect(!(await manager.status(for: model).isReady))
+        #expect(await manager.status(for: model).isReady)
     }
 
     @Test(.timeLimit(.minutes(1)))
@@ -490,8 +605,7 @@ struct HuggingFaceModelDownloadTests {
             Task {
                 try await manager.downloadFile(
                     from: url.deletingLastPathComponent().appendingPathComponent("\(index).bin"),
-                    to: root.appendingPathComponent("encoder/\(index).bin"),
-                    expectedFileSizeBytes: Int64(payload.count)
+                    to: root.appendingPathComponent("encoder/\(index).bin")
                 ) { _ in }
             }
         }
@@ -515,8 +629,7 @@ struct HuggingFaceModelDownloadTests {
         defer { next.stop() }
         let target = root.appendingPathComponent("next/weights.bin")
         try await manager.downloadFile(
-            from: nextURL, to: target,
-            expectedFileSizeBytes: Int64(payload.count)
+            from: nextURL, to: target
         ) { _ in }
         #expect(try Data(contentsOf: target) == payload)
         #expect(next.rangeRequestCount == 2)
@@ -527,28 +640,32 @@ struct HuggingFaceModelDownloadTests {
         let server = LocalRangeHTTPServer(payload: payload)
         let url = try server.start()
         defer { server.stop() }
-        let (manager, root) = Self.makeManager()
+        let (_, root) = Self.makeManager()
+        let digest = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let manager = HuggingFaceModelAssetManager(
+            applicationSupportDirectory: root,
+            checksumResolver: { _ in .sha256(digest) })
+        let rejectingManager = HuggingFaceModelAssetManager(
+            applicationSupportDirectory: root,
+            checksumResolver: { _ in .sha256(String(repeating: "0", count: 64)) })
         defer { try? FileManager.default.removeItem(at: root) }
         let target = root.appendingPathComponent("tokenizer.json")
         let previous = Data("old asset".utf8)
         try previous.write(to: target)
         do {
-            try await manager.downloadFile(
-                from: url, to: target,
-                expectedFileSizeBytes: 123
+            try await rejectingManager.downloadFile(
+                from: url, to: target
             ) { _ in }
-            Issue.record("Expected size validation failure")
-        } catch ModelAssetError.fileSizeMismatch {}
+            Issue.record("Expected checksum validation failure")
+        } catch is ModelDownloadIntegrityError {}
         #expect(try Data(contentsOf: target) == previous)
         try await manager.downloadFile(
-            from: url, to: target,
-            expectedFileSizeBytes: Int64(payload.count)
+            from: url, to: target
         ) { _ in }
         #expect(try Data(contentsOf: target) == payload)
         let requests = server.getRequestCount
         try await manager.downloadFile(
-            from: url, to: target,
-            expectedFileSizeBytes: Int64(payload.count)
+            from: url, to: target
         ) { _ in }
         #expect(server.getRequestCount == requests)
         #expect(

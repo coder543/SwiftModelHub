@@ -4,7 +4,7 @@ public actor HuggingFaceModelAssetManager {
     private let catalog: [ModelAsset]
     private let applicationSupportDirectory: URL
     private let sharedStorage: SharedModelStorage?
-    private let checksumResolver: @Sendable (URL) async throws -> ModelFileChecksum?
+    private let metadataResolver: @Sendable (URL) async throws -> ModelFileMetadata?
     private var activeDownloads: [String: Task<Void, Error>] = [:]
     private var activeFileTargets: Set<URL> = []
     private let requestPool = DownloadRequestPool(limit: 10)
@@ -17,7 +17,7 @@ public actor HuggingFaceModelAssetManager {
         self.init(
             catalog: catalog, applicationSupportDirectory: applicationSupportDirectory,
             sharedStorage: sharedStorage,
-            checksumResolver: { try await ModelFileChecksum.fromHuggingFace($0) })
+            metadataResolver: { try await ModelFileMetadata.fromHuggingFace($0) })
     }
 
     init(
@@ -25,14 +25,37 @@ public actor HuggingFaceModelAssetManager {
         sharedStorage: SharedModelStorage? = nil,
         checksumResolver: @escaping @Sendable (URL) async throws -> ModelFileChecksum?
     ) {
+        self.init(
+            catalog: catalog, applicationSupportDirectory: applicationSupportDirectory,
+            sharedStorage: sharedStorage,
+            metadataResolver: { url in
+                try await checksumResolver(url).map {
+                    ModelFileMetadata(sizeBytes: nil, checksum: $0)
+                }
+            })
+    }
+
+    init(
+        catalog: [ModelAsset] = [], applicationSupportDirectory: URL,
+        sharedStorage: SharedModelStorage? = nil,
+        metadataResolver: @escaping @Sendable (URL) async throws -> ModelFileMetadata?
+    ) {
         self.catalog = catalog
         self.applicationSupportDirectory = applicationSupportDirectory
         self.sharedStorage = sharedStorage
-        self.checksumResolver = checksumResolver
+        self.metadataResolver = metadataResolver
     }
 
     public func statuses() async -> [ModelDownloadStatus] {
         await statuses(for: catalog)
+    }
+
+    private func resolvedMetadata(for source: URL) async throws -> ModelFileMetadata? {
+        let metadata = try await metadataResolver(source)
+        if ModelFileChecksum.isHubURL(source), metadata == nil {
+            throw ModelDownloadIntegrityError.missingChecksum
+        }
+        return metadata
     }
 
     public func statuses(for models: [ModelAsset]) async -> [ModelDownloadStatus] {
@@ -101,7 +124,7 @@ public actor HuggingFaceModelAssetManager {
         let url = localModelURL(for: model)
         let drafterURL = cachedSpeculativeDrafterURL(for: model)
         let hasRequiredDrafter = model.enabledSpeculativeDrafter == nil || drafterURL != nil
-        if complete(url, expectedSize: model.expectedFileSizeBytes) {
+        if complete(url) {
             try? markExcludedFromBackup(url.deletingLastPathComponent())
             try? markExcludedFromBackup(url)
             return ModelDownloadStatus(
@@ -145,34 +168,26 @@ public actor HuggingFaceModelAssetManager {
     }
 
     /// Downloads an arbitrary model asset using the same parallel range transport as GGUF files.
-    /// Hugging Face files are verified against the Hub's SHA-256 (LFS) or Git blob
-    /// SHA-1. Supply expectedSHA256 for a publisher manifest or a non-Hub URL.
+    /// Hugging Face files are verified against the SHA-256 or Git blob SHA-1 from Hub metadata.
     /// Existing files are verified before reuse; failed downloads preserve the destination.
     public func downloadFile(
         from url: URL,
         to destination: URL,
-        expectedFileSizeBytes: Int64? = nil,
-        expectedSHA256: String? = nil,
         progress: @escaping @MainActor (ModelDownloadProgress) -> Void
     ) async throws {
         try Task.checkCancellation()
         let target = destination.standardizedFileURL
         guard activeFileTargets.insert(target).inserted else { throw ModelAssetError.badResponse }
         defer { activeFileTargets.remove(target) }
-        let checksum: ModelFileChecksum?
-        if let expectedSHA256 {
-            checksum = try ModelFileChecksum(sha256: expectedSHA256)
-        } else {
-            checksum = try await checksumResolver(url)
-        }
+        let metadata = try await resolvedMetadata(for: url)
         try await downloadFile(
-            from: url, to: destination, expectedFileSizeBytes: expectedFileSizeBytes,
-            checksum: checksum, registered: true, progress: progress)
+            from: url, to: destination,
+            metadata: metadata, registered: true, progress: progress)
     }
 
     private func downloadFile(
-        from url: URL, to destination: URL, expectedFileSizeBytes: Int64?,
-        checksum: ModelFileChecksum?, registered: Bool = false,
+        from url: URL, to destination: URL,
+        metadata: ModelFileMetadata?, registered: Bool = false,
         progress: @escaping @MainActor (ModelDownloadProgress) -> Void
     ) async throws {
         try Task.checkCancellation()
@@ -183,29 +198,20 @@ public actor HuggingFaceModelAssetManager {
             }
         }
         defer { if !registered { activeFileTargets.remove(target) } }
-        if let expected = expectedFileSizeBytes {
-            guard expected >= 0 else { throw ModelAssetError.badResponse }
-            let values = try? target.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-            if values?.isRegularFile == true, values?.fileSize == Int(exactly: expected) {
-                if try matchesChecksum(target, checksum: checksum) {
-                    await progress(
-                        ModelDownloadProgress(bytesWritten: expected, totalBytes: expected))
-                    return
-                }
-            }
+        if try verified(target, checksum: metadata?.checksum) {
+            let bytes = fileSize(at: target)
+            await progress(ModelDownloadProgress(bytesWritten: bytes, totalBytes: bytes))
+            return
         }
         let parent = target.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         try markExcludedFromBackup(parent)
         let staging = parent.appendingPathComponent(".download-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: staging) }
-        try await downloadRequiredFile(from: url, to: staging, progress: progress)
+        try await downloadRequiredFile(
+            from: url, to: staging, metadata: metadata, progress: progress)
         try Task.checkCancellation()
-        if let expected = expectedFileSizeBytes {
-            let size = try staging.resourceValues(forKeys: [.fileSizeKey]).fileSize
-            guard size == Int(exactly: expected) else { throw ModelAssetError.fileSizeMismatch }
-        }
-        try checksum?.verify(staging, displayName: target.lastPathComponent)
+        try metadata?.checksum.verify(staging, displayName: target.lastPathComponent)
         try Task.checkCancellation()
         if FileManager.default.fileExists(atPath: target.path) {
             _ = try FileManager.default.replaceItemAt(target, withItemAt: staging)
@@ -228,66 +234,80 @@ public actor HuggingFaceModelAssetManager {
         try await prepareSharedModel(model, restore: true)
 
         let target = localModelURL(for: model)
-        let modelChecksum = try await checksumResolver(model.downloadURL)
+        let modelMetadata = try await resolvedMetadata(for: model.downloadURL)
+        let modelSize = modelMetadata?.sizeBytes
+        let modelChecksum = modelMetadata?.checksum
         let modelExists = try verified(
-            target, expectedSize: model.expectedFileSizeBytes, checksum: modelChecksum)
+            target, checksum: modelChecksum)
         let drafter = model.enabledSpeculativeDrafter
         let drafterTarget = drafter.map(localSpeculativeDrafterURL)
-        let drafterChecksum: ModelFileChecksum?
+        let drafterMetadata: ModelFileMetadata?
         if let drafter {
-            drafterChecksum = try await checksumResolver(drafter.downloadURL)
+            drafterMetadata = try await resolvedMetadata(for: drafter.downloadURL)
         } else {
-            drafterChecksum = nil
+            drafterMetadata = nil
         }
+        let drafterSize = drafterMetadata?.sizeBytes
+        let drafterChecksum = drafterMetadata?.checksum
         let drafterExists =
             try drafterTarget.map {
                 try verified(
-                    $0, expectedSize: drafter?.expectedFileSizeBytes, checksum: drafterChecksum)
+                    $0, checksum: drafterChecksum)
             }
             ?? false
         let projector = model.multimodalProjector
         let projectorTarget = projector.map(localMultimodalProjectorURL)
         var projectorExists =
-            projectorTarget.map { complete($0, expectedSize: model.expectedProjectorFileSizeBytes) }
+            projectorTarget.map(complete)
             ?? false
-        let projectorRemoteInfo: RemoteFileInfo?
-        if let projector, !projectorExists {
-            projectorRemoteInfo = try await remoteFileInfoIfAvailable(at: projector.downloadURL)
-            if model.expectedProjectorFileSizeBytes != nil, projectorRemoteInfo == nil {
+        var projectorRemoteInfo: RemoteFileInfo?
+        var projectorMetadata: ModelFileMetadata?
+        if let projector {
+            do {
+                projectorMetadata = try await resolvedMetadata(for: projector.downloadURL)
+                if let metadata = projectorMetadata {
+                    projectorRemoteInfo = RemoteFileInfo(
+                        size: metadata.sizeBytes,
+                        acceptsRanges: metadata.acceptsRanges)
+                } else if !projectorExists {
+                    projectorRemoteInfo = try await remoteFileInfoIfAvailable(
+                        at: projector.downloadURL)
+                }
+            } catch let error as NSError
+                where error.domain == "SwiftModelHub.HTTP"
+                && error.code == 404 && model.expectedProjectorFileSizeBytes == nil
+                && !projectorExists
+            {
+                // Optional projectors may be absent; every transferred file still needs a checksum.
+            }
+            if model.expectedProjectorFileSizeBytes != nil, !projectorExists,
+                projectorRemoteInfo == nil
+            {
                 throw ModelAssetError.badResponse
             }
-        } else {
-            projectorRemoteInfo = nil
-        }
-        let projectorRemoteSize = projectorRemoteInfo?.size
-        let projectorAvailable = projectorExists || projectorRemoteInfo != nil
-        let projectorChecksum: ModelFileChecksum?
-        if let projector, projectorAvailable {
-            projectorChecksum = try await checksumResolver(projector.downloadURL)
-            if let projectorTarget {
+            if let projectorTarget, projectorMetadata != nil {
                 projectorExists = try verified(
-                    projectorTarget, expectedSize: model.expectedProjectorFileSizeBytes,
-                    checksum: projectorChecksum)
+                    projectorTarget, checksum: projectorMetadata?.checksum)
             }
-        } else {
-            projectorChecksum = nil
         }
+        let projectorAvailable = projectorExists || projectorRemoteInfo != nil
+        let projectorSize = projectorMetadata?.sizeBytes ?? projectorRemoteInfo?.size
         let shouldDownloadProjector =
             projector != nil && !projectorExists && projectorAvailable
         let cachedProjectorSize = projectorTarget.map(fileSize) ?? 0
 
         let aggregator = await ModelDownloadProgressAggregator(
             modelBytes: modelExists ? fileSize(at: target) : 0,
-            modelTotalBytes: modelExists ? fileSize(at: target) : model.expectedFileSizeBytes,
+            modelTotalBytes: modelExists ? fileSize(at: target) : modelSize,
             projectorBytes: projectorExists ? cachedProjectorSize : 0,
             projectorTotalBytes: projectorExists
                 ? cachedProjectorSize
-                : projectorRemoteSize ?? model.expectedProjectorFileSizeBytes,
+                : projectorSize,
             includesProjector: projectorExists || shouldDownloadProjector,
             drafterBytes: drafterExists ? drafterTarget.map(fileSize) ?? 0 : 0,
             drafterTotalBytes: drafterExists
                 ? drafterTarget.map(fileSize)
-                : drafter?.expectedFileSizeBytes,
+                : drafterSize,
             includesDrafter: drafter != nil,
             progress: progress
         )
@@ -306,8 +326,7 @@ public actor HuggingFaceModelAssetManager {
                 from: model.downloadURL,
                 to: target,
                 legacyURL: legacyModelURL(for: model),
-                expectedSize: model.expectedFileSizeBytes,
-                checksum: modelChecksum,
+                metadata: modelMetadata,
                 progress: { update in
                     aggregator.updateModel(update)
                 }
@@ -317,14 +336,14 @@ public actor HuggingFaceModelAssetManager {
 
         if let drafter, !drafterExists {
             try await downloadSpeculativeDrafter(
-                drafter, for: model, checksum: drafterChecksum, progress: aggregator)
+                drafter, for: model, metadata: drafterMetadata, progress: aggregator)
         }
 
         if let projector, shouldDownloadProjector {
             try await downloadMultimodalProjector(
                 projector,
                 for: model,
-                checksum: projectorChecksum,
+                metadata: projectorMetadata,
                 progress: aggregator
             )
         }
@@ -517,11 +536,11 @@ public actor HuggingFaceModelAssetManager {
         return Int64(size)
     }
 
-    private func complete(_ url: URL, expectedSize: Int64?) -> Bool {
-        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-            values.isRegularFile == true, let size = values.fileSize, size > 0
+    private func complete(_ url: URL) -> Bool {
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey]),
+            values.isRegularFile == true
         else { return false }
-        return expectedSize.map { $0 == Int64(size) } ?? true
+        return true
     }
 
     private func matchesChecksum(_ url: URL, checksum: ModelFileChecksum?) throws -> Bool {
@@ -531,10 +550,10 @@ public actor HuggingFaceModelAssetManager {
         } catch ModelDownloadIntegrityError.checksumMismatch { return false }
     }
 
-    private func verified(_ url: URL, expectedSize: Int64?, checksum: ModelFileChecksum?) throws
+    private func verified(_ url: URL, checksum: ModelFileChecksum?) throws
         -> Bool
     {
-        try complete(url, expectedSize: expectedSize) && matchesChecksum(url, checksum: checksum)
+        try complete(url) && matchesChecksum(url, checksum: checksum)
     }
 
     private func cachedMultimodalProjectorURL(for model: ModelAsset) -> URL? {
@@ -542,7 +561,7 @@ public actor HuggingFaceModelAssetManager {
             return nil
         }
         let url = localMultimodalProjectorURL(for: projector)
-        return complete(url, expectedSize: model.expectedProjectorFileSizeBytes) ? url : nil
+        return complete(url) ? url : nil
     }
 
     private func cachedSpeculativeDrafterURL(for model: ModelAsset) -> URL? {
@@ -550,7 +569,7 @@ public actor HuggingFaceModelAssetManager {
             return nil
         }
         let url = localSpeculativeDrafterURL(for: drafter)
-        return complete(url, expectedSize: drafter.expectedFileSizeBytes) ? url : nil
+        return complete(url) ? url : nil
     }
 
     private func markExcludedFromBackup(_ url: URL) throws {
@@ -564,11 +583,11 @@ public actor HuggingFaceModelAssetManager {
         guard let sharedStorage else { return }
         try await sharedStorage.prepare(
             source: model.downloadURL, legacyURL: legacyModelURL(for: model),
-            target: localModelURL(for: model), expectedSize: model.expectedFileSizeBytes,
+            target: localModelURL(for: model),
             restore: restore
         )
         guard
-            complete(localModelURL(for: model), expectedSize: model.expectedFileSizeBytes)
+            complete(localModelURL(for: model))
                 || restore
         else {
             return
@@ -577,31 +596,32 @@ public actor HuggingFaceModelAssetManager {
             try await sharedStorage.prepare(
                 source: drafter.downloadURL, legacyURL: legacyDrafterURL(for: drafter),
                 target: localSpeculativeDrafterURL(for: drafter),
-                expectedSize: drafter.expectedFileSizeBytes, restore: restore)
+                restore: restore)
         }
         if let projector = model.multimodalProjector {
             try await sharedStorage.prepare(
                 source: projector.downloadURL, legacyURL: legacyProjectorURL(for: projector),
                 target: localMultimodalProjectorURL(for: projector),
-                expectedSize: model.expectedProjectorFileSizeBytes, restore: restore)
+                restore: restore)
         }
     }
 
     private func downloadManagedFile(
-        from source: URL, to target: URL, legacyURL: URL, expectedSize: Int64?,
-        checksum: ModelFileChecksum?,
+        from source: URL, to target: URL, legacyURL: URL,
+        metadata: ModelFileMetadata?,
         progress: @escaping @MainActor (ModelDownloadProgress) -> Void
     ) async throws {
         if let sharedStorage {
             try await sharedStorage.download(
-                source: source, legacyURL: legacyURL, target: target, expectedSize: expectedSize,
-                checksum: checksum
+                source: source, legacyURL: legacyURL, target: target,
+                checksum: metadata?.checksum
             ) { staging in
-                try await self.downloadRequiredFile(from: source, to: staging, progress: progress)
+                try await self.downloadRequiredFile(
+                    from: source, to: staging, metadata: metadata, progress: progress)
             }
         } else {
             try await downloadFile(
-                from: source, to: target, expectedFileSizeBytes: expectedSize, checksum: checksum,
+                from: source, to: target, metadata: metadata,
                 progress: progress)
         }
     }
@@ -617,12 +637,12 @@ public actor HuggingFaceModelAssetManager {
     private func downloadMultimodalProjector(
         _ projector: LanguageModelProjectorAsset,
         for model: ModelAsset,
-        checksum: ModelFileChecksum?,
+        metadata: ModelFileMetadata?,
         progress: ModelDownloadProgressAggregator
     ) async throws {
         let target = localMultimodalProjectorURL(for: projector)
         if try verified(
-            target, expectedSize: model.expectedProjectorFileSizeBytes, checksum: checksum)
+            target, checksum: metadata?.checksum)
         {
             try? markExcludedFromBackup(target.deletingLastPathComponent())
             try? markExcludedFromBackup(target)
@@ -639,7 +659,7 @@ public actor HuggingFaceModelAssetManager {
             from: projector.downloadURL,
             to: target,
             legacyURL: legacyProjectorURL(for: projector),
-            expectedSize: model.expectedProjectorFileSizeBytes, checksum: checksum
+            metadata: metadata
         ) { update in
             progress.updateProjector(update)
         }
@@ -649,11 +669,11 @@ public actor HuggingFaceModelAssetManager {
     private func downloadSpeculativeDrafter(
         _ drafter: LanguageModelDrafterAsset,
         for model: ModelAsset,
-        checksum: ModelFileChecksum?,
+        metadata: ModelFileMetadata?,
         progress: ModelDownloadProgressAggregator
     ) async throws {
         let target = localSpeculativeDrafterURL(for: drafter)
-        if try verified(target, expectedSize: drafter.expectedFileSizeBytes, checksum: checksum) {
+        if try verified(target, checksum: metadata?.checksum) {
             try? markExcludedFromBackup(target.deletingLastPathComponent())
             try? markExcludedFromBackup(target)
             await progress.finishDrafter(bytes: fileSize(at: target))
@@ -668,7 +688,7 @@ public actor HuggingFaceModelAssetManager {
             from: drafter.downloadURL,
             to: target,
             legacyURL: legacyDrafterURL(for: drafter),
-            expectedSize: drafter.expectedFileSizeBytes, checksum: checksum
+            metadata: metadata
         ) { update in
             progress.updateDrafter(update)
         }
@@ -705,7 +725,7 @@ public actor HuggingFaceModelAssetManager {
         if httpResponse.statusCode == 404 {
             return nil
         }
-        throw ModelAssetError.badResponse
+        throw ModelDownloadHTTPResponse.error(httpResponse)
     }
 
     nonisolated(unsafe) static var parallelDownloadMinimumBytes: Int64 = 128 * 1024 * 1024
@@ -714,13 +734,14 @@ public actor HuggingFaceModelAssetManager {
     private func downloadRequiredFile(
         from url: URL,
         to target: URL,
+        metadata: ModelFileMetadata?,
         progress: @escaping @MainActor (ModelDownloadProgress) -> Void
     ) async throws {
         try Task.checkCancellation()
         let request = URLRequest(url: url)
 
         if let parallelDownload = await parallelDownloadIfSupported(
-            request: request, progress: progress)
+            request: request, metadata: metadata, progress: progress)
         {
             try Task.checkCancellation()
             do {
@@ -767,10 +788,18 @@ public actor HuggingFaceModelAssetManager {
 
     private func parallelDownloadIfSupported(
         request: URLRequest,
+        metadata: ModelFileMetadata?,
         progress: @escaping @MainActor (ModelDownloadProgress) -> Void
     ) async -> ParallelRangeDownload? {
-        guard let url = request.url,
-            let remoteInfo = try? await remoteFileInfoIfAvailable(at: url),
+        guard let url = request.url else { return nil }
+        let remoteInfo: RemoteFileInfo?
+        if let metadata, metadata.sizeBytes != nil {
+            remoteInfo = RemoteFileInfo(
+                size: metadata.sizeBytes, acceptsRanges: metadata.acceptsRanges)
+        } else {
+            remoteInfo = try? await remoteFileInfoIfAvailable(at: url)
+        }
+        guard let remoteInfo,
             let totalBytes = remoteInfo.size,
             remoteInfo.acceptsRanges,
             totalBytes >= Self.parallelDownloadMinimumBytes
@@ -790,11 +819,14 @@ public actor HuggingFaceModelAssetManager {
     }
 
     private func finishDownload(_ temporaryURL: URL, response: URLResponse, to target: URL) throws {
-        guard let httpResponse = response as? HTTPURLResponse,
-            (200..<300).contains(httpResponse.statusCode)
-        else {
+        guard let httpResponse = response as? HTTPURLResponse else {
             try? FileManager.default.removeItem(at: temporaryURL)
             throw ModelAssetError.badResponse
+        }
+        guard (200..<300).contains(httpResponse.statusCode)
+        else {
+            try? FileManager.default.removeItem(at: temporaryURL)
+            throw ModelDownloadHTTPResponse.error(httpResponse)
         }
 
         if FileManager.default.fileExists(atPath: target.path) {
@@ -1346,7 +1378,6 @@ public enum ModelAssetError: LocalizedError {
     case badResponse
     case cancelled
     case rangeNotSupported
-    case fileSizeMismatch
 
     public var errorDescription: String? {
         switch self {
@@ -1356,8 +1387,6 @@ public enum ModelAssetError: LocalizedError {
             "Download canceled."
         case .rangeNotSupported:
             "The server does not support partial downloads."
-        case .fileSizeMismatch:
-            "The downloaded file does not match its expected size."
         }
     }
 }

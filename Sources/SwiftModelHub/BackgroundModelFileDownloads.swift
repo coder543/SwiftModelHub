@@ -8,7 +8,7 @@ public enum BackgroundModelFileState: Sendable, Equatable {
 
 /// Durable file downloads with concurrent background ranges for large files.
 /// The app owns the session ID and directory. Complete files, including reused
-/// staging files, must match the supplied HF digest before becoming ready.
+/// staging files, must match the checksum obtained from HF before becoming ready.
 @MainActor
 public final class BackgroundModelFileDownloads: NSObject {
   fileprivate struct Part: Codable, Sendable {
@@ -170,28 +170,29 @@ public final class BackgroundModelFileDownloads: NSObject {
     await schedule()
   }
 
-  public func start(id: String, from url: URL, expectedBytes: Int64, sha256: String? = nil) async throws {
-    guard UUID(uuidString: id) != nil, expectedBytes > 0, url.scheme == "https" else {
+  public func start(id: String, from url: URL) async throws {
+    guard UUID(uuidString: id) != nil, url.scheme == "https" else {
       throw ModelAssetError.badResponse
     }
-    let checksum: ModelFileChecksum
-    if let sha256 { checksum = try ModelFileChecksum(sha256: sha256) }
+    guard let metadata = try await ModelFileMetadata.fromHuggingFace(url)
     else {
-      guard let resolved = try await ModelFileChecksum.fromHuggingFace(url) else {
-        throw ModelDownloadIntegrityError.missingChecksum
-      }
-      checksum = resolved
+      throw ModelDownloadIntegrityError.missingChecksum
     }
     let sha256Value: String
     let gitBlobValue: String?
-    switch checksum {
-    case .sha256(let value): sha256Value = value; gitBlobValue = nil
-    case .gitBlobSHA1(let value): sha256Value = ""; gitBlobValue = value
+    switch metadata.checksum {
+    case .sha256(let value):
+      sha256Value = value
+      gitBlobValue = nil
+    case .gitBlobSHA1(let value):
+      sha256Value = ""
+      gitBlobValue = value
     }
+    // Used only to plan ranges and report progress, never to verify the file.
+    let transferBytes = metadata.sizeBytes ?? 0
     guard !verifying.contains(id) else { return }
     if let existing = jobs[id], existing.url == url, existing.sha256 == sha256Value,
-      existing.gitBlobSHA1 == gitBlobValue,
-      existing.bytes == expectedBytes, existing.error == nil
+      existing.gitBlobSHA1 == gitBlobValue, existing.error == nil
     {
       await resume()
       return
@@ -201,7 +202,8 @@ public final class BackgroundModelFileDownloads: NSObject {
       throw ModelAssetError.badResponse
     }
     cleanup(id)
-    let job = Job(id: id, url: url, bytes: expectedBytes, sha256: sha256Value, gitBlobSHA1: gitBlobValue)
+    let job = Job(
+      id: id, url: url, bytes: transferBytes, sha256: sha256Value, gitBlobSHA1: gitBlobValue)
     jobs[id] = job
     try save()
     onChange?(id, .downloading(0))
@@ -379,9 +381,6 @@ public final class BackgroundModelFileDownloads: NSObject {
         if response.status == 200 {
           // Advertised range support is advisory. A full 200 response can
           // replace all parts, but must still pass the full-file digest.
-          guard size == Int(exactly: job.bytes) else {
-            throw BackgroundModelDownloadError.sizeMismatch(actual: size, expected: job.bytes)
-          }
           jobs[key.id]?.parts = nil
           try save()
           try FileManager.default.moveItem(at: source, to: incoming(key.id))
@@ -414,6 +413,7 @@ public final class BackgroundModelFileDownloads: NSObject {
   }
 
   private func progress(_ job: Job) -> Double {
+    guard job.bytes > 0 else { return 0 }
     if let parts = job.parts {
       let total = parts.indices.reduce(Int64(0)) { sum, index in
         let length = parts[index].length
@@ -490,10 +490,6 @@ public final class BackgroundModelFileDownloads: NSObject {
               }
             }
             try FileManager.default.moveItem(at: assembly, to: source)
-          }
-          let size = try source.resourceValues(forKeys: [.fileSizeKey]).fileSize
-          guard size == Int(exactly: job.bytes) else {
-            throw BackgroundModelDownloadError.sizeMismatch(actual: size, expected: job.bytes)
           }
           try job.checksum.verify(source)
           if FileManager.default.fileExists(atPath: target.path) {

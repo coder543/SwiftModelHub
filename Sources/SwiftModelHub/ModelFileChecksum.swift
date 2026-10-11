@@ -79,27 +79,7 @@ enum ModelFileChecksum: Sendable, Equatable {
   static func fromHuggingFace(_ url: URL, configuration: URLSessionConfiguration = .ephemeral)
     async throws -> Self?
   {
-    guard isHubURL(url), let resolve = url.pathComponents.firstIndex(of: "resolve"),
-      resolve > 1, url.pathComponents.count > resolve + 2
-    else { return nil }
-    let session = URLSession(
-      configuration: configuration, delegate: ChecksumMetadataRedirectDelegate(),
-      delegateQueue: nil
-    )
-    defer { session.invalidateAndCancel() }
-    var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
-    request.httpMethod = "HEAD"
-    request.timeoutInterval = 30
-    let (_, response) = try await session.data(for: request)
-    try Task.checkCancellation()
-    guard let response = response as? HTTPURLResponse, (200..<400).contains(response.statusCode)
-    else {
-      throw ModelAssetError.badResponse
-    }
-    guard let checksum = fromHuggingFace(response) else {
-      throw ModelDownloadIntegrityError.missingChecksum
-    }
-    return checksum
+    try await ModelFileMetadata.fromHuggingFace(url, configuration: configuration)?.checksum
   }
 
   static func isHubURL(_ url: URL) -> Bool {
@@ -115,6 +95,65 @@ enum ModelFileChecksum: Sendable, Equatable {
     if validHex(digest, length: 64) { return .sha256(digest) }
     if validHex(digest, length: 40) { return .gitBlobSHA1(digest) }
     return nil
+  }
+}
+
+struct ModelFileMetadata: Sendable {
+  let sizeBytes: Int64?
+  let checksum: ModelFileChecksum
+  var acceptsRanges = false
+
+  static func fromHuggingFace(_ url: URL, configuration: URLSessionConfiguration = .ephemeral)
+    async throws -> Self?
+  {
+    guard ModelFileChecksum.isHubURL(url),
+      let resolve = url.pathComponents.firstIndex(of: "resolve"),
+      resolve > 1, url.pathComponents.count > resolve + 2
+    else { return nil }
+    let session = URLSession(
+      configuration: configuration, delegate: ChecksumMetadataRedirectDelegate(),
+      delegateQueue: nil
+    )
+    defer { session.invalidateAndCancel() }
+    var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+    request.httpMethod = "HEAD"
+    request.timeoutInterval = 30
+    let (_, response) = try await session.data(for: request)
+    try Task.checkCancellation()
+    guard let response = response as? HTTPURLResponse else { throw ModelAssetError.badResponse }
+    guard (200..<400).contains(response.statusCode) else {
+      throw ModelDownloadHTTPResponse.error(response)
+    }
+    return try fromHuggingFace(response)
+  }
+
+  static func fromHuggingFace(_ response: HTTPURLResponse) throws -> Self {
+    guard let checksum = ModelFileChecksum.fromHuggingFace(response) else {
+      throw ModelDownloadIntegrityError.missingChecksum
+    }
+    // A redirect's Content-Length describes its response body, not the model.
+    let size =
+      response.value(forHTTPHeaderField: "X-Linked-Size").flatMap(Int64.init)
+      ?? ((200..<300).contains(response.statusCode)
+        ? response.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init) : nil)
+    return Self(
+      sizeBytes: size.flatMap { $0 > 0 ? $0 : nil }, checksum: checksum,
+      acceptsRanges: response.value(forHTTPHeaderField: "Accept-Ranges")?.lowercased() == "bytes")
+  }
+}
+
+enum ModelDownloadHTTPResponse {
+  static func error(_ response: HTTPURLResponse) -> NSError {
+    let headers = response.allHeaderFields.reduce(into: [String: String]()) { result, field in
+      result[String(describing: field.key)] = String(describing: field.value)
+    }
+    var info: [String: Any] = [
+      NSLocalizedDescriptionKey:
+        "HTTP \(response.statusCode): \(HTTPURLResponse.localizedString(forStatusCode: response.statusCode)).",
+      "Response headers": headers,
+    ]
+    if let url = response.url { info[NSURLErrorFailingURLErrorKey] = url }
+    return NSError(domain: "SwiftModelHub.HTTP", code: response.statusCode, userInfo: info)
   }
 }
 

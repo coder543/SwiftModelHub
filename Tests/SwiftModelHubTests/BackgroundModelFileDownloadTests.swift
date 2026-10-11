@@ -264,8 +264,10 @@ struct BackgroundModelFileDownloadTests {
       Issue.record("Incomplete HTTP 206 was accepted")
       return
     }
-    #expect(message.contains("expected \(payload.count) bytes"))
-    #expect(message.contains("received \(body.count) bytes"))
+    #expect(message.lowercased().contains("checksum mismatch"))
+    #expect(
+      message.contains(SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()))
+    #expect(message.contains(SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined()))
     #expect(result.payload == nil)
   }
 

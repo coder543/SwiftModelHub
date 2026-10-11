@@ -61,7 +61,7 @@ public struct SharedModelStorage: Sendable {
     /// Reuse another app's download, or migrate a verified private download.
     /// Ordinary discovery skips busy assets; an explicit restore waits for their download.
     public func prepare(
-        source: URL, legacyURL: URL, target: URL, expectedSize: Int64?, restore: Bool = false
+        source: URL, legacyURL: URL, target: URL, restore: Bool = false
     ) async throws {
         guard isAvailable, Self.relativePath(target, in: directory(fallback: target)) != nil else {
             return
@@ -80,33 +80,34 @@ public struct SharedModelStorage: Sendable {
         defer { lease.unlock() }
         try await prepareLocked(
             source: source, key: key, legacyURL: legacyURL, target: target,
-            expectedSize: expectedSize,
             restore: restore)
     }
 
     public func download(
-        source: URL, legacyURL: URL, target: URL, expectedSize: Int64?,
+        source: URL, legacyURL: URL, target: URL,
         fetch: @Sendable (URL) async throws -> Void
     ) async throws {
         try await download(
             source: source, legacyURL: legacyURL, target: target,
-            expectedSize: expectedSize, checksum: nil, fetch: fetch)
+            checksum: try await ModelFileChecksum.fromHuggingFace(source), fetch: fetch)
     }
 
     func download(
-        source: URL, legacyURL: URL, target: URL, expectedSize: Int64?,
+        source: URL, legacyURL: URL, target: URL,
         checksum: ModelFileChecksum?,
         fetch: @Sendable (URL) async throws -> Void
     ) async throws {
         guard isAvailable else { throw SharedModelStorageError.unavailable }
+        if ModelFileChecksum.isHubURL(source), checksum == nil {
+            throw ModelDownloadIntegrityError.missingChecksum
+        }
         let key = sourceKey(source, legacyURL: legacyURL, target: target)
         let lease = try await lock("asset-\(key)")
         defer { lease.unlock() }
         try await prepareLocked(
             source: source, key: key, legacyURL: legacyURL, target: target,
-            expectedSize: expectedSize,
             restore: true)
-        if complete(target, expectedSize: expectedSize) {
+        if isRegularFile(target) {
             do {
                 try checksum?.verify(target)
                 return
@@ -121,9 +122,6 @@ public struct SharedModelStorage: Sendable {
         defer { try? FileManager.default.removeItem(at: staging) }
         try await fetch(staging)
         try Task.checkCancellation()
-        guard complete(staging, expectedSize: expectedSize) else {
-            throw ModelAssetError.fileSizeMismatch
-        }
         let blob = try Self.fingerprint(staging)
         if case .sha256(let expected) = checksum {
             guard blob.digest == expected else {
@@ -137,16 +135,16 @@ public struct SharedModelStorage: Sendable {
     }
 
     private func recoverPublishedTarget(
-        key: String, legacyURL: URL, target: URL, expectedSize: Int64?
+        key: String, legacyURL: URL, target: URL
     ) async throws -> Bool {
-        if complete(target, expectedSize: expectedSize) {
+        if isRegularFile(target) {
             // Recover a crash between publishing the link and its reference.
             if try read(Reference.self, at: referenceURL(for: target)) == nil {
                 try await publish(target, key: key, target: target)
             }
             // A previous migration may have committed its link before removing
             // the private copy. Never remove that copy based on size alone.
-            if legacyURL != target, complete(legacyURL, expectedSize: expectedSize),
+            if legacyURL != target, isRegularFile(legacyURL),
                 let reference = try read(Reference.self, at: referenceURL(for: target)),
                 try Self.fingerprint(legacyURL).digest == reference.blob.digest
             {
@@ -193,22 +191,22 @@ public struct SharedModelStorage: Sendable {
     }
 
     private func prepareLocked(
-        source: URL, key: String, legacyURL: URL, target: URL, expectedSize: Int64?, restore: Bool
+        source: URL, key: String, legacyURL: URL, target: URL, restore: Bool
     ) async throws {
         let tombstone = try removedURL(key)
         if FileManager.default.fileExists(atPath: tombstone.path) {
             // A file copied back into this client's directory explicitly restores
             // a local asset. Remote discovery must still respect removals.
-            guard restore || (source.isFileURL && complete(target, expectedSize: expectedSize))
+            guard restore || (source.isFileURL && isRegularFile(target))
             else { return }
             try FileManager.default.removeItem(at: tombstone)
         }
         if try await recoverPublishedTarget(
-            key: key, legacyURL: legacyURL, target: target, expectedSize: expectedSize)
+            key: key, legacyURL: legacyURL, target: target)
         {
             return
         }
-        if complete(legacyURL, expectedSize: expectedSize) {
+        if isRegularFile(legacyURL) {
             if source.isFileURL {
                 try await publish(legacyURL, key: key, target: target)
                 return
@@ -233,7 +231,7 @@ public struct SharedModelStorage: Sendable {
         let metadata = try await lock("metadata")
         defer { metadata.unlock() }
         if let blob = try read(Blob.self, at: indexURL(key)),
-            complete(try blobURL(blob), expectedSize: expectedSize ?? blob.size)
+            isRegularFile(try blobURL(blob))
         {
             try retain(blob, key: key, target: target)
         }
@@ -248,7 +246,7 @@ public struct SharedModelStorage: Sendable {
         defer { metadata.unlock() }
         let destination = try blobURL(blob)
         let existingMatches =
-            try complete(destination, expectedSize: blob.size)
+            try isRegularFile(destination)
             && Self.fingerprint(destination).digest == blob.digest
         if !existingMatches {
             try FileManager.default.createDirectory(
@@ -342,12 +340,11 @@ public struct SharedModelStorage: Sendable {
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: url, options: .atomic)
     }
-    private func complete(_ url: URL, expectedSize: Int64?) -> Bool {
+    private func isRegularFile(_ url: URL) -> Bool {
         guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-            attributes[.type] as? FileAttributeType == .typeRegular,
-            let size = attributes[.size] as? NSNumber, size.int64Value > 0
+            attributes[.type] as? FileAttributeType == .typeRegular
         else { return false }
-        return expectedSize.map { $0 == size.int64Value } ?? true
+        return true
     }
     private static func relativePath(_ url: URL, in root: URL) -> String? {
         let prefix = root.standardizedFileURL.path + "/"

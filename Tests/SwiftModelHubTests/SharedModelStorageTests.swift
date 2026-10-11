@@ -18,7 +18,7 @@ struct SharedModelStorageTests {
         let bad = Data([4, 3, 2, 1])
         let checksum = ModelFileChecksum.sha256(Self.digest(good))
         try await storage.download(
-            source: source, legacyURL: legacy, target: target, expectedSize: 4, checksum: checksum
+            source: source, legacyURL: legacy, target: target, checksum: checksum
         ) {
             try good.write(to: $0)
         }
@@ -28,7 +28,7 @@ struct SharedModelStorageTests {
         try handle.close()
         await #expect(throws: ModelDownloadIntegrityError.self) {
             try await storage.download(
-                source: source, legacyURL: legacy, target: target, expectedSize: 4,
+                source: source, legacyURL: legacy, target: target,
                 checksum: checksum
             ) {
                 try bad.write(to: $0)
@@ -36,7 +36,7 @@ struct SharedModelStorageTests {
         }
         #expect(try Data(contentsOf: target) == bad)
         try await storage.download(
-            source: source, legacyURL: legacy, target: target, expectedSize: 4, checksum: checksum
+            source: source, legacyURL: legacy, target: target, checksum: checksum
         ) {
             try good.write(to: $0)
         }
@@ -204,15 +204,13 @@ struct SharedModelStorageTests {
             legacyDirectory: legacy)
         try await storage.download(
             source: a.downloadURL, legacyURL: legacy.appendingPathComponent(a.fileName),
-            target: aURL,
-            expectedSize: 4
+            target: aURL, checksum: .sha256(Self.digest(Data([1, 2, 3, 4])))
         ) { target in
             try Data([1, 2, 3, 4]).write(to: target)
         }
         try await storage.download(
             source: b.downloadURL, legacyURL: legacy.appendingPathComponent(b.fileName),
-            target: bURL,
-            expectedSize: 4
+            target: bURL, checksum: .sha256(Self.digest(Data([4, 3, 2, 1])))
         ) { target in
             try Data([4, 3, 2, 1]).write(to: target)
         }
@@ -251,22 +249,24 @@ struct SharedModelStorageTests {
             source: requested, legacyURL: secondLegacy,
             legacyDirectory: secondLegacy.deletingLastPathComponent())
         try await first.prepare(
-            source: requested, legacyURL: legacy, target: target, expectedSize: 4)
+            source: requested, legacyURL: legacy, target: target)
         try await second.prepare(
-            source: requested, legacyURL: secondLegacy, target: secondTarget, expectedSize: 4)
+            source: requested, legacyURL: secondLegacy, target: secondTarget)
         #expect(!FileManager.default.fileExists(atPath: target.path))
         #expect(!FileManager.default.fileExists(atPath: secondTarget.path))
         #expect(try Data(contentsOf: legacy) == oldBytes)
 
         let fetches = FetchCounter()
         try await first.download(
-            source: requested, legacyURL: legacy, target: target, expectedSize: 4
+            source: requested, legacyURL: legacy, target: target,
+            checksum: .sha256(Self.digest(requestedBytes))
         ) {
             await fetches.increment()
             try requestedBytes.write(to: $0)
         }
         try await second.download(
-            source: requested, legacyURL: secondLegacy, target: secondTarget, expectedSize: 4
+            source: requested, legacyURL: secondLegacy, target: secondTarget,
+            checksum: .sha256(Self.digest(requestedBytes))
         ) {
             await fetches.increment()
             try requestedBytes.write(to: $0)
@@ -318,9 +318,11 @@ struct SharedModelStorageTests {
             try Data([1, 2, 3, 4]).write(to: url)
         }
         async let one: Void = first.download(
-            source: source, legacyURL: legacy, target: a, expectedSize: 4, fetch: fetch)
+            source: source, legacyURL: legacy, target: a,
+            checksum: .sha256(Self.digest(Data([1, 2, 3, 4]))), fetch: fetch)
         async let two: Void = second.download(
-            source: source, legacyURL: legacy, target: b, expectedSize: 4, fetch: fetch)
+            source: source, legacyURL: legacy, target: b,
+            checksum: .sha256(Self.digest(Data([1, 2, 3, 4]))), fetch: fetch)
         _ = try await (one, two)
         #expect(await counter.count == 1)
         #expect(try inode(a) == inode(b))
@@ -350,7 +352,8 @@ struct SharedModelStorageTests {
         }
         let download = Task {
             try await first.download(
-                source: asset.downloadURL, legacyURL: legacy, target: target, expectedSize: 4
+                source: asset.downloadURL, legacyURL: legacy, target: target,
+                checksum: .sha256(Self.digest(Data([1, 2, 3, 4])))
             ) { url in
                 signalStart.yield(())
                 for await _ in release { break }
@@ -446,16 +449,20 @@ struct SharedModelStorageTests {
             source: source, legacyURL: legacy, legacyDirectory: legacy.deletingLastPathComponent())
         let retained = second.localURL(
             source: source, legacyURL: legacy, legacyDirectory: legacy.deletingLastPathComponent())
-        try await first.download(source: source, legacyURL: legacy, target: target, expectedSize: 4)
-        {
+        try await first.download(
+            source: source, legacyURL: legacy, target: target,
+            checksum: .sha256(Self.digest(Data([1, 2, 3, 4])))
+        ) {
             try Data([1, 2, 3, 4]).write(to: $0)
         }
         if otherClient {
             try await second.prepare(
-                source: source, legacyURL: legacy, target: retained, expectedSize: 4)
+                source: source, legacyURL: legacy, target: retained)
         }
-        try await first.download(source: source, legacyURL: legacy, target: target, expectedSize: 5)
-        {
+        try await first.download(
+            source: source, legacyURL: legacy, target: target,
+            checksum: .sha256(Self.digest(Data([5, 6, 7, 8, 9])))
+        ) {
             try Data([5, 6, 7, 8, 9]).write(to: $0)
         }
         #expect(try Data(contentsOf: target) == Data([5, 6, 7, 8, 9]))
@@ -484,16 +491,18 @@ struct SharedModelStorageTests {
         let legacy = root.appendingPathComponent("old/model.gguf")
         let target = storage.localURL(
             source: source, legacyURL: legacy, legacyDirectory: root.appendingPathComponent("old"))
-        await #expect(throws: ModelAssetError.self) {
+        await #expect(throws: ModelDownloadIntegrityError.self) {
             try await storage.download(
-                source: source, legacyURL: legacy, target: target, expectedSize: 4
+                source: source, legacyURL: legacy, target: target,
+                checksum: .sha256(Self.digest(Data([1, 2, 3, 4])))
             ) {
                 try Data([1, 2]).write(to: $0)
             }
         }
         #expect(!FileManager.default.fileExists(atPath: target.path))
         try await storage.download(
-            source: source, legacyURL: legacy, target: target, expectedSize: 4
+            source: source, legacyURL: legacy, target: target,
+            checksum: .sha256(Self.digest(Data([1, 2, 3, 4])))
         ) {
             try Data([1, 2, 3, 4]).write(to: $0)
         }
@@ -515,7 +524,7 @@ struct SharedModelStorageTests {
         try put(bytes, at: target)
         try put(bytes, at: legacy)
         try await storage.prepare(
-            source: source, legacyURL: legacy, target: target, expectedSize: 4)
+            source: source, legacyURL: legacy, target: target)
         #expect(!FileManager.default.fileExists(atPath: legacy.path))
         #expect(try Data(contentsOf: target) == bytes)
         try await storage.remove(target)
