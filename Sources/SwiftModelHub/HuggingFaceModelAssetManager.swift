@@ -359,7 +359,8 @@ public actor HuggingFaceModelAssetManager {
 
     public func deleteLanguageModel(
         _ model: ModelAsset,
-        preservingProjectorsFor knownModels: [ModelAsset] = []
+        preservingProjectorsFor knownModels: [ModelAsset] = [],
+        removeOrphanedProjectors: Bool = true
     ) async throws {
         // Explicit deletion also applies to locally discovered files.
         let target = localModelURL(for: model)
@@ -368,13 +369,22 @@ public actor HuggingFaceModelAssetManager {
         }
         if let drafter = model.speculativeDrafter {
             let drafterTarget = localSpeculativeDrafterURL(for: drafter)
-            if FileManager.default.fileExists(atPath: drafterTarget.path) {
+            let shared = knownModels.contains { other in
+                guard other.id != model.id || other.downloadURL != model.downloadURL,
+                    let otherDrafter = other.speculativeDrafter
+                else { return false }
+                return localSpeculativeDrafterURL(for: otherDrafter).standardizedFileURL
+                    == drafterTarget.standardizedFileURL
+            }
+            if !shared && FileManager.default.fileExists(atPath: drafterTarget.path) {
                 try await removeManagedFile(drafterTarget)
             }
         }
 
-        let remainingModels = knownModels.filter { $0.id != model.id }
-        try await removeOrphanedMultimodalProjectors(preserving: remainingModels)
+        if removeOrphanedProjectors {
+            let remainingModels = knownModels.filter { $0.id != model.id }
+            try await removeOrphanedMultimodalProjectors(preserving: remainingModels)
+        }
     }
 
     public func localModelURL(for model: ModelAsset) -> URL {
