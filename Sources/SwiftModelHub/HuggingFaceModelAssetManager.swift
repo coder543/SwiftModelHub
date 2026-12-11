@@ -68,8 +68,7 @@ public actor HuggingFaceModelAssetManager {
         if sharedStorage?.isAvailable == true {
             for model in knownModels { try? await prepareSharedModel(model) }
             let legacy = applicationSupportDirectory.appendingPathComponent("Models")
-            let knownLegacyPaths = Set(
-                knownModels.map { legacyModelURL(for: $0).standardizedFileURL.path })
+            let knownLegacyPaths = Set(knownModelPaths(knownModels, legacy: true))
             if let files = FileManager.default.enumerator(
                 at: legacy, includingPropertiesForKeys: [.isRegularFileKey],
                 options: [.skipsHiddenFiles])
@@ -84,7 +83,7 @@ public actor HuggingFaceModelAssetManager {
                 }
             }
         }
-        let knownPaths = Set(knownModels.map { localModelURL(for: $0).standardizedFileURL.path })
+        let knownPaths = Set(knownModelPaths(knownModels))
         guard
             let urls = FileManager.default.enumerator(
                 at: modelsDirectory,
@@ -124,12 +123,17 @@ public actor HuggingFaceModelAssetManager {
         let url = localModelURL(for: model)
         let drafterURL = cachedSpeculativeDrafterURL(for: model)
         let hasRequiredDrafter = model.enabledSpeculativeDrafter == nil || drafterURL != nil
+        let hasRequiredShards =
+            hasDistinctShardTargets(model)
+            && model.additionalShards.allSatisfy {
+                fileSize(at: shardURL(for: $0, model: model)) == $0.expectedFileSizeBytes
+            }
         if complete(url) {
             try? markExcludedFromBackup(url.deletingLastPathComponent())
             try? markExcludedFromBackup(url)
             return ModelDownloadStatus(
                 model: model,
-                state: hasRequiredDrafter ? .cached(url) : .needsUpdate(url),
+                state: hasRequiredDrafter && hasRequiredShards ? .cached(url) : .needsUpdate(url),
                 multimodalProjectorURL: cachedMultimodalProjectorURL(for: model),
                 speculativeDrafterURL: drafterURL
             )
@@ -228,6 +232,7 @@ public actor HuggingFaceModelAssetManager {
         guard model.isDownloadable else {
             return
         }
+        guard hasDistinctShardTargets(model) else { throw ModelAssetError.invalidSplit }
         if let sharedStorage, !sharedStorage.isAvailable {
             throw SharedModelStorageError.unavailable
         }
@@ -239,6 +244,15 @@ public actor HuggingFaceModelAssetManager {
         let modelChecksum = modelMetadata?.checksum
         let modelExists = try verified(
             target, checksum: modelChecksum)
+        var shards:
+            [(asset: ModelAssetShard, target: URL, metadata: ModelFileMetadata?, exists: Bool)] =
+                []
+        for shard in model.additionalShards {
+            let url = shardURL(for: shard, model: model)
+            let metadata = try await resolvedMetadata(for: shard.downloadURL)
+            let exists = try verified(url, checksum: metadata?.checksum)
+            shards.append((shard, url, metadata, exists))
+        }
         let drafter = model.enabledSpeculativeDrafter
         let drafterTarget = drafter.map(localSpeculativeDrafterURL)
         let drafterMetadata: ModelFileMetadata?
@@ -299,6 +313,15 @@ public actor HuggingFaceModelAssetManager {
         let aggregator = await ModelDownloadProgressAggregator(
             modelBytes: modelExists ? fileSize(at: target) : 0,
             modelTotalBytes: modelExists ? fileSize(at: target) : modelSize,
+            shards: shards.map { shard in
+                let cached = shard.exists ? fileSize(at: shard.target) : 0
+                return (
+                    cached,
+                    shard.exists
+                        ? cached
+                        : shard.metadata?.sizeBytes ?? shard.asset.expectedFileSizeBytes
+                )
+            },
             projectorBytes: projectorExists ? cachedProjectorSize : 0,
             projectorTotalBytes: projectorExists
                 ? cachedProjectorSize
@@ -334,6 +357,20 @@ public actor HuggingFaceModelAssetManager {
             await aggregator.finishModel(bytes: fileSize(at: target))
         }
 
+        for (index, shard) in shards.enumerated() where !shard.exists {
+            try await downloadManagedFile(
+                from: shard.asset.downloadURL,
+                to: shard.target,
+                legacyURL: shardURL(for: shard.asset, model: model, legacy: true),
+                metadata: shard.metadata
+            ) { update in
+                aggregator.updateShard(index, progress: update)
+            }
+            let bytes = fileSize(at: shard.target)
+            await aggregator.updateShard(
+                index, progress: ModelDownloadProgress(bytesWritten: bytes, totalBytes: bytes))
+        }
+
         if let drafter, !drafterExists {
             try await downloadSpeculativeDrafter(
                 drafter, for: model, metadata: drafterMetadata, progress: aggregator)
@@ -362,10 +399,24 @@ public actor HuggingFaceModelAssetManager {
         preservingProjectorsFor knownModels: [ModelAsset] = [],
         removeOrphanedProjectors: Bool = true
     ) async throws {
+        guard hasDistinctShardTargets(model) else { throw ModelAssetError.invalidSplit }
         // Explicit deletion also applies to locally discovered files.
         let target = localModelURL(for: model)
         if FileManager.default.fileExists(atPath: target.path) {
             try await removeManagedFile(target)
+        }
+        for shard in model.additionalShards {
+            let url = shardURL(for: shard, model: model)
+            let shared = knownModels.contains { other in
+                guard other.id != model.id || other.downloadURL != model.downloadURL
+                else { return false }
+                return other.additionalShards.contains {
+                    shardURL(for: $0, model: other).standardizedFileURL == url.standardizedFileURL
+                }
+            }
+            if !shared && FileManager.default.fileExists(atPath: url.path) {
+                try await removeManagedFile(url)
+            }
         }
         if let drafter = model.speculativeDrafter {
             let drafterTarget = localSpeculativeDrafterURL(for: drafter)
@@ -405,6 +456,29 @@ public actor HuggingFaceModelAssetManager {
             )
         }
         return applicationSupportDirectory.appendingPathComponent("Models/\(model.fileName)")
+    }
+
+    private func shardURL(for shard: ModelAssetShard, model: ModelAsset, legacy: Bool = false)
+        -> URL
+    {
+        let primary = legacy ? legacyModelURL(for: model) : localModelURL(for: model)
+        return primary.deletingLastPathComponent().appendingPathComponent(
+            Self.sanitizedPathComponent(shard.downloadURL.lastPathComponent))
+    }
+
+    private func knownModelPaths(_ models: [ModelAsset], legacy: Bool = false) -> [String] {
+        models.flatMap { model in
+            let primary = legacy ? legacyModelURL(for: model) : localModelURL(for: model)
+            let shards = model.additionalShards.map {
+                shardURL(for: $0, model: model, legacy: legacy)
+            }
+            return ([primary] + shards).map { $0.standardizedFileURL.path }
+        }
+    }
+
+    private func hasDistinctShardTargets(_ model: ModelAsset) -> Bool {
+        let targets = knownModelPaths([model]).map { $0.lowercased() }
+        return Set(targets).count == targets.count
     }
 
     public func localMultimodalProjectorURL(for projector: LanguageModelProjectorAsset) -> URL {
@@ -591,6 +665,7 @@ public actor HuggingFaceModelAssetManager {
 
     private func prepareSharedModel(_ model: ModelAsset, restore: Bool = false) async throws {
         guard let sharedStorage else { return }
+        guard hasDistinctShardTargets(model) else { throw ModelAssetError.invalidSplit }
         try await sharedStorage.prepare(
             source: model.downloadURL, legacyURL: legacyModelURL(for: model),
             target: localModelURL(for: model),
@@ -601,6 +676,12 @@ public actor HuggingFaceModelAssetManager {
                 || restore
         else {
             return
+        }
+        for shard in model.additionalShards {
+            try await sharedStorage.prepare(
+                source: shard.downloadURL,
+                legacyURL: shardURL(for: shard, model: model, legacy: true),
+                target: shardURL(for: shard, model: model), restore: restore)
         }
         if let drafter = model.enabledSpeculativeDrafter {
             try await sharedStorage.prepare(
@@ -860,6 +941,7 @@ private final class ModelDownloadProgressAggregator {
     }
 
     private var model: Component
+    private var shards: [Component]
     private var projector: Component?
     private var drafter: Component?
     private let progress: @MainActor (ModelDownloadProgress) -> Void
@@ -867,6 +949,7 @@ private final class ModelDownloadProgressAggregator {
     init(
         modelBytes: Int64,
         modelTotalBytes: Int64?,
+        shards: [(bytesWritten: Int64, totalBytes: Int64)],
         projectorBytes: Int64,
         projectorTotalBytes: Int64?,
         includesProjector: Bool,
@@ -876,6 +959,9 @@ private final class ModelDownloadProgressAggregator {
         progress: @escaping @MainActor (ModelDownloadProgress) -> Void
     ) {
         model = Component(bytesWritten: modelBytes, totalBytes: modelTotalBytes)
+        self.shards = shards.map {
+            Component(bytesWritten: $0.bytesWritten, totalBytes: $0.totalBytes)
+        }
         projector =
             includesProjector
             ? Component(bytesWritten: projectorBytes, totalBytes: projectorTotalBytes)
@@ -898,6 +984,14 @@ private final class ModelDownloadProgressAggregator {
     func finishModel(bytes: Int64) {
         model.bytesWritten = bytes
         model.totalBytes = bytes
+        emitCurrent()
+    }
+
+    func updateShard(_ index: Int, progress update: ModelDownloadProgress) {
+        shards[index].bytesWritten = update.bytesWritten
+        if update.totalBytes > 0 {
+            shards[index].totalBytes = update.totalBytes
+        }
         emitCurrent()
     }
 
@@ -942,7 +1036,7 @@ private final class ModelDownloadProgressAggregator {
     }
 
     func emitCurrent() {
-        let components = [model, projector, drafter].compactMap(\.self)
+        let components = [model, projector, drafter].compactMap(\.self) + shards
         let bytesWritten = components.reduce(Int64(0)) { $0 + $1.bytesWritten }
         let totalBytes = components.reduce(Int64(0)) { total, component in
             total + (component.totalBytes ?? 0)
@@ -1388,6 +1482,7 @@ public enum ModelAssetError: LocalizedError {
     case badResponse
     case cancelled
     case rangeNotSupported
+    case invalidSplit
 
     public var errorDescription: String? {
         switch self {
@@ -1397,6 +1492,8 @@ public enum ModelAssetError: LocalizedError {
             "Download canceled."
         case .rangeNotSupported:
             "The server does not support partial downloads."
+        case .invalidSplit:
+            "The model shards must have distinct file names."
         }
     }
 }

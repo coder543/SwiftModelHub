@@ -14,6 +14,7 @@ public struct ModelAsset: Identifiable, Hashable, Sendable {
     public let downloadURL: URL
     public let expectedFileSizeBytes: Int64?
     public let expectedProjectorFileSizeBytes: Int64?
+    public let additionalShards: [ModelAssetShard]
     public let speculativeDrafter: LanguageModelDrafterAsset?
     public let multimodalProjector: LanguageModelProjectorAsset?
     public let detail: String
@@ -26,6 +27,7 @@ public struct ModelAsset: Identifiable, Hashable, Sendable {
         id: String, displayName: String, quantization: String, fileName: String,
         downloadURL: URL, expectedFileSizeBytes: Int64? = nil,
         expectedProjectorFileSizeBytes: Int64? = nil,
+        additionalShards: [ModelAssetShard] = [],
         speculativeDrafter: LanguageModelDrafterAsset? = nil,
         multimodalProjector: LanguageModelProjectorAsset? = nil,
         detail: String = "", isCustom: Bool = false
@@ -37,6 +39,7 @@ public struct ModelAsset: Identifiable, Hashable, Sendable {
         self.downloadURL = downloadURL
         self.expectedFileSizeBytes = expectedFileSizeBytes
         self.expectedProjectorFileSizeBytes = expectedProjectorFileSizeBytes
+        self.additionalShards = additionalShards
         self.speculativeDrafter = speculativeDrafter
         self.multimodalProjector = multimodalProjector
         self.detail = detail
@@ -93,6 +96,16 @@ public struct ModelAsset: Identifiable, Hashable, Sendable {
         }.joined(separator: " ")
     }
 
+}
+
+public nonisolated struct ModelAssetShard: Hashable, Codable, Sendable {
+    public let downloadURL: URL
+    public let expectedFileSizeBytes: Int64
+
+    public init(downloadURL: URL, expectedFileSizeBytes: Int64) {
+        self.downloadURL = downloadURL
+        self.expectedFileSizeBytes = expectedFileSizeBytes
+    }
 }
 
 public struct ModelDownloadStatus: Identifiable, Equatable, Sendable {

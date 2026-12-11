@@ -220,6 +220,53 @@ final class LocalRangeHTTPServer: @unchecked Sendable {
 @MainActor
 struct HuggingFaceModelDownloadTests {
     @Test(arguments: [false, true])
+    func splitGGUFRequiresAndManagesSiblingShards(shared: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let payload = Data([8, 6, 7, 5])
+        let server = LocalRangeHTTPServer(payload: payload)
+        let checksum = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let source = try server.start().deletingLastPathComponent()
+        defer { server.stop() }
+        let primaryName = "model-00001-of-00002.gguf"
+        let shardName = "model-00002-of-00002.gguf"
+        let primary = source.appendingPathComponent(primaryName)
+        let shard = source.appendingPathComponent(shardName)
+        let storage = SharedModelStorage(
+            containerURL: root.appendingPathComponent("group"), clientIdentifier: "app")
+        let manager = HuggingFaceModelAssetManager(
+            applicationSupportDirectory: root.appendingPathComponent("private"),
+            sharedStorage: shared ? storage : nil,
+            metadataResolver: { _ in
+                ModelFileMetadata(sizeBytes: Int64(payload.count), checksum: .sha256(checksum))
+            })
+        let mainOnly = ModelAsset(
+            id: "model", displayName: "Model", quantization: "Test", fileName: primaryName,
+            downloadURL: primary)
+        let bundle = ModelAsset(
+            id: "model", displayName: "Model", quantization: "Test", fileName: primaryName,
+            downloadURL: primary,
+            additionalShards: [
+                .init(downloadURL: shard, expectedFileSizeBytes: Int64(payload.count))
+            ])
+
+        try await manager.downloadLanguageModel(mainOnly) { _ in }
+        let target = await manager.localModelURL(for: bundle)
+        #expect(await manager.status(for: bundle).state == .needsUpdate(target))
+        var progress: ModelDownloadProgress?
+        try await manager.downloadLanguageModel(bundle) { progress = $0 }
+        #expect(await manager.status(for: bundle).state == .cached(target))
+        let sibling = target.deletingLastPathComponent().appendingPathComponent(shardName)
+        #expect(try Data(contentsOf: sibling) == payload)
+        #expect(progress == ModelDownloadProgress(bytesWritten: 8, totalBytes: 8))
+        #expect(await manager.discoveredLocalModels(excluding: [bundle]).isEmpty)
+
+        try await manager.deleteLanguageModel(bundle)
+        #expect(await manager.status(for: bundle).state == .missing)
+        #expect(!FileManager.default.fileExists(atPath: sibling.path))
+    }
+
+    @Test(arguments: [false, true])
     func catalogEstimatesNeverRejectVerifiedModelsOrCompanions(shared: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
