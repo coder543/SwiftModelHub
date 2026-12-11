@@ -37,12 +37,11 @@ struct BackgroundModelFileDownloadTests {
       try await Task.sleep(for: .milliseconds(10))
     }
     if transport == "wrong-range" {
-      guard case .failed(let message) = state else {
-        Issue.record("Wrong range accepted")
-        return
-      }
-      #expect(message.contains("byte range"))
-      #expect(!FileManager.default.fileExists(atPath: downloads.fileURL(for: id).path))
+      // A mismatched Content-Range abandons parts and falls back to one
+      // full transfer (mirroring the foreground path); the full-file
+      // digest still gates readiness.
+      #expect(state == .ready)
+      #expect(try Data(contentsOf: downloads.fileURL(for: id)) == payload)
     } else {
       #expect(state == .ready)
       #expect(try Data(contentsOf: downloads.fileURL(for: id)) == payload)
@@ -375,5 +374,130 @@ struct BackgroundModelFileDownloadTests {
     }
     try await reopened.remove(id: id)
     #expect(!FileManager.default.fileExists(atPath: downloads.fileURL(for: id).path))
+  }
+
+  @Test(arguments: [false, true])
+  func relaunchRecoversPayloadFromEitherCrashWindow(readyFlag: Bool) async throws {
+    let payload = Data("crash window payload".utf8)
+    let server = LocalRangeHTTPServer(payload: payload)
+    let url = try server.start()
+    defer { server.stop() }
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let id = UUID().uuidString
+    let digest = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+    let job: [String: Any] = [
+      "id": id, "url": url.absoluteString, "bytes": payload.count, "sha256": digest,
+      "ready": readyFlag,
+    ]
+    try JSONSerialization.data(withJSONObject: [id: job]).write(
+      to: root.appendingPathComponent("downloads.json"))
+    // ready=true models the pre-fix crash (payload already staged, flag
+    // never cleared); ready=false the journal-first crash (payload intact).
+    let stagedName = readyFlag ? id + ".incoming" : id + ".payload"
+    try payload.write(to: root.appendingPathComponent(stagedName))
+    let downloads = try BackgroundModelFileDownloads(
+      identifier: UUID().uuidString, directory: root, configuration: .ephemeral)
+    var state: BackgroundModelFileState?
+    downloads.onChange = { _, value in state = value }
+    await downloads.resume()
+    for _ in 0..<300 {
+      if state == .ready { break }
+      if case .failed = state { break }
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(state == .ready)
+    #expect(try Data(contentsOf: downloads.fileURL(for: id)) == payload)
+    #expect(server.getRequestCount == 0)
+  }
+
+  @Test func cancelPersistsAndRelaunchReportsCancelledWithoutTransferring() async throws {
+    let payload = Data("cancel me".utf8)
+    let server = LocalRangeHTTPServer(payload: payload)
+    let url = try server.start()
+    defer { server.stop() }
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let id = UUID().uuidString
+    try saveJob(id: id, url: url, payload: payload, root: root)
+    let downloads = try BackgroundModelFileDownloads(
+      identifier: UUID().uuidString, directory: root, configuration: .ephemeral)
+    var state: BackgroundModelFileState?
+    downloads.onChange = { _, value in state = value }
+    try await downloads.cancel(id: id)
+    #expect(state == .cancelled)
+    await downloads.resume()
+    #expect(state == .cancelled)
+    #expect(server.getRequestCount == 0)
+    let saved =
+      try JSONSerialization.jsonObject(
+        with: Data(contentsOf: root.appendingPathComponent("downloads.json")))
+      as? [String: [String: Any]]
+    #expect(saved?[id]?["cancelled"] as? Bool == true)
+  }
+
+  @Test func cancelThenStartRetainsCompletedPartsAndResumes() async throws {
+    let payload = Data((0..<32768).map { UInt8($0 % 251) })
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let id = UUID().uuidString
+    let url = URL(string: "https://huggingface.co/test/repo/resolve/main/model.gguf")!
+    let digest = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+    let parts = (0..<4).map { ["offset": $0 * 8192, "length": 8192] }
+    try saveJob(id: id, url: url, payload: payload, root: root, parts: parts)
+    for index in 0..<4 {
+      try payload.subdata(in: index * 8192..<(index + 1) * 8192)
+        .write(to: root.appendingPathComponent("\(id).\(index).part"))
+    }
+    let downloads = try BackgroundModelFileDownloads(
+      identifier: UUID().uuidString, directory: root, configuration: .ephemeral,
+      metadataResolver: { _ in
+        try ModelFileMetadata(sizeBytes: Int64(payload.count), checksum: .sha256(digest))
+      })
+    var state: BackgroundModelFileState?
+    downloads.onChange = { _, value in state = value }
+    try await downloads.cancel(id: id)
+    #expect(state == .cancelled)
+    for index in 0..<4 {
+      #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("\(id).\(index).part").path))
+    }
+    try await downloads.start(id: id, from: url)
+    for _ in 0..<300 {
+      if state == .ready { break }
+      if case .failed = state { break }
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(state == .ready)
+    #expect(try Data(contentsOf: downloads.fileURL(for: id)) == payload)
+    let saved =
+      try JSONSerialization.jsonObject(
+        with: Data(contentsOf: root.appendingPathComponent("downloads.json")))
+      as? [String: [String: Any]]
+    #expect(saved?[id]?["cancelled"] == nil)
+    // Cancelling a completed job is rejected rather than silently undone.
+    await #expect(throws: ModelAssetError.self) {
+      try await downloads.cancel(id: id)
+    }
+  }
+
+  @Test(.timeLimit(.minutes(1)))
+  func concurrentAndLateWaitersAllReturnWhenEventsFinish() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let downloads = try BackgroundModelFileDownloads(
+      identifier: UUID().uuidString, directory: root, configuration: .ephemeral)
+    let first = Task { await downloads.waitForBackgroundEvents() }
+    let second = Task { await downloads.waitForBackgroundEvents() }
+    try await Task.sleep(for: .milliseconds(100))
+    downloads.simulateBackgroundEventsFinishedForTesting()
+    try await first.value
+    try await second.value
+    // A caller arriving after the finish also returns immediately: the
+    // finished flag is level-based, not consumed by the first caller.
+    await downloads.waitForBackgroundEvents()
   }
 }

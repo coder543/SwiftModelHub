@@ -2,7 +2,7 @@ import Foundation
 
 public enum BackgroundModelFileState: Sendable, Equatable {
   case downloading(Double)
-  case verifying, ready
+  case verifying, ready, cancelled
   case failed(String)
 }
 
@@ -23,6 +23,12 @@ public final class BackgroundModelFileDownloads: NSObject {
     var gitBlobSHA1: String?
     var error: String?
     var ready = false
+    var cancelled: Bool?
+    /// Monotonic per-job event generation. Transfer tasks are tagged with
+    /// the generation they were enqueued under; events from an older
+    /// generation (e.g. completions of tasks cancelled before a resume)
+    /// are ignored instead of failing the resumed job.
+    var generation: Int?
     var parts: [Part]?
     var rangeChecked: Bool?
 
@@ -42,14 +48,26 @@ public final class BackgroundModelFileDownloads: NSObject {
   private let sessionIdentifier: String
   private let sharedContainerIdentifier: String?
   private var jobs: [String: Job]
+  /// Last generation seen per removed job id (in-process), so a later job
+  /// reusing the id never matches stale events from its predecessor.
+  private var retiredGenerations: [String: Int] = [:]
   private var verifying = Set<String>()
   private var verifiedThisSession = Set<String>()
   private var preparing = Set<String>()
   private var receivedBytes: [DownloadKey: Int64] = [:]
   private var scheduling = false
+  /// Client operations (`start`/`resume`) currently in flight. A waiter
+  /// must not return while one is suspended before enqueueing any work
+  /// (e.g. inside the metadata HEAD), when no represented work exists yet.
+  private var inFlightOperations = 0
   private var eventsFinished = false
-  private var eventWaiter: CheckedContinuation<Void, Never>?
+  private var eventWaiters: [CheckedContinuation<Void, Never>] = []
   private var testingConfiguration: URLSessionConfiguration?
+  /// Internal test seam (set via the testing-configuration initializer);
+  /// production resolves Hub metadata over the network.
+  var metadataResolver: @MainActor @Sendable (URL) async throws -> ModelFileMetadata? = { url in
+    try await ModelFileMetadata.fromHuggingFace(url)
+  }
   private var minimumRangeBytes: Int64 = 128 * 1024 * 1024
   private var maximumConcurrentRequests = 10
   private var eventTask: Task<Void, Never>?
@@ -79,6 +97,9 @@ public final class BackgroundModelFileDownloads: NSObject {
     jobs =
       (try? Data(contentsOf: directory.appendingPathComponent("downloads.json")))
       .flatMap { try? JSONDecoder().decode([String: Job].self, from: $0) } ?? [:]
+    retiredGenerations =
+      (try? Data(contentsOf: directory.appendingPathComponent("generations.json")))
+      .flatMap { try? JSONDecoder().decode([String: Int].self, from: $0) } ?? [:]
     super.init()
     let stream = events.stream
     eventTask = Task { [weak self] in
@@ -90,7 +111,8 @@ public final class BackgroundModelFileDownloads: NSObject {
 
   convenience init(
     identifier: String, directory: URL, configuration: URLSessionConfiguration,
-    minimumRangeBytes: Int64 = 128 * 1024 * 1024, maximumConcurrentRequests: Int = 10
+    minimumRangeBytes: Int64 = 128 * 1024 * 1024, maximumConcurrentRequests: Int = 10,
+    metadataResolver: (@MainActor @Sendable (URL) async throws -> ModelFileMetadata?)? = nil
   )
     throws
   {
@@ -98,6 +120,7 @@ public final class BackgroundModelFileDownloads: NSObject {
     testingConfiguration = configuration
     self.minimumRangeBytes = max(2, minimumRangeBytes)
     self.maximumConcurrentRequests = max(1, maximumConcurrentRequests)
+    if let metadataResolver { self.metadataResolver = metadataResolver }
   }
 
   deinit {
@@ -109,7 +132,15 @@ public final class BackgroundModelFileDownloads: NSObject {
   public func expectedBytes(for id: String) -> Int64? { jobs[id]?.bytes }
 
   public func resume() async {
+    inFlightOperations += 1
+    defer {
+      inFlightOperations -= 1
+      Task { [weak self] in await self?.notifyWaitersIfIdle() }
+    }
     let tasks = await session.allTasks
+    // Live transfers resumed below are still in flight: any finished flag
+    // from a previous wake is stale and must not let waiters return early.
+    if !tasks.isEmpty { eventsFinished = false }
     for task in tasks {
       if let key = DownloadKey(task.taskDescription) {
         receivedBytes[key] = max(0, task.countOfBytesReceived)
@@ -125,23 +156,67 @@ public final class BackgroundModelFileDownloads: NSObject {
         }
         do {
           let source = fileURL(for: job.id)
-          if FileManager.default.fileExists(atPath: incoming(job.id).path) {
-            try FileManager.default.removeItem(at: incoming(job.id))
+          let staged = incoming(job.id)
+          if !FileManager.default.fileExists(atPath: source.path),
+            FileManager.default.fileExists(atPath: staged.path)
+          {
+            // Crashed after the payload was staged for re-verification
+            // under the previous ordering (ready flag never cleared).
+            // The staged copy is the only one left; keep and verify it.
+            jobs[job.id]?.ready = false
+            try save()
+            verify(job.id)
+          } else {
+            // Journal intent *before* touching files: a crash after this
+            // save but before the move leaves ready=false with the
+            // payload intact, and the payload branch below recovers it.
+            jobs[job.id]?.ready = false
+            try save()
+            if FileManager.default.fileExists(atPath: staged.path) {
+              try FileManager.default.removeItem(at: staged)
+            }
+            try FileManager.default.moveItem(at: source, to: staged)
+            verify(job.id)
           }
-          try FileManager.default.moveItem(at: source, to: incoming(job.id))
-          jobs[job.id]?.ready = false
-          try save()
-          verify(job.id)
         } catch { fail(job.id, message: error.localizedDescription) }
+      } else if job.cancelled == true {
+        onChange?(job.id, .cancelled)
       } else if let error = job.error {
         onChange?(job.id, .failed(error))
       } else if FileManager.default.fileExists(atPath: incoming(job.id).path) {
         verify(job.id)
+      } else if FileManager.default.fileExists(
+        atPath: DownloadKey(id: job.id, part: nil, generation: job.generation ?? 0)
+          .incoming(in: directory).path)
+      {
+        // Crash between the delegate staging a full transfer to its
+        // generation-tagged path and received() promoting it: recover
+        // the staged bytes instead of re-downloading them.
+        do {
+          let staged = DownloadKey(id: job.id, part: nil, generation: job.generation ?? 0)
+            .incoming(in: directory)
+          try FileManager.default.moveItem(at: staged, to: incoming(job.id))
+          verify(job.id)
+        } catch { fail(job.id, message: error.localizedDescription) }
+      } else if !verifying.contains(job.id),
+        FileManager.default.fileExists(atPath: fileURL(for: job.id).path)
+      {
+        // Crash window from the journal-first ordering above: ready was
+        // cleared and saved, but the payload was never staged.
+        do {
+          try FileManager.default.moveItem(
+            at: fileURL(for: job.id), to: incoming(job.id))
+          verify(job.id)
+        } catch { fail(job.id, message: error.localizedDescription) }
       } else {
+        // An in-flight verification owns this job's files; promotion
+        // here would race its assembly.
+        guard !verifying.contains(job.id) else { continue }
         if let parts = job.parts {
           do {
             for index in parts.indices {
-              let staged = DownloadKey(id: job.id, part: index).incoming(in: directory)
+              let staged = DownloadKey(id: job.id, part: index, generation: job.generation ?? 0)
+                .incoming(in: directory)
               guard FileManager.default.fileExists(atPath: staged.path) else { continue }
               let size = try staged.resourceValues(forKeys: [.fileSizeKey]).fileSize
               if size == Int(exactly: job.bytes) {
@@ -170,12 +245,48 @@ public final class BackgroundModelFileDownloads: NSObject {
     await schedule()
   }
 
+  /// Starts (or re-attaches to) a background download. `id` must be a UUID
+  /// string — it names the job's on-disk files — and `url` must be an HTTPS
+  /// Hugging Face `/resolve/` URL, whose Hub metadata supplies the digest
+  /// every completed file is verified against before becoming ready.
   public func start(id: String, from url: URL) async throws {
-    guard UUID(uuidString: id) != nil, url.scheme == "https" else {
-      throw ModelAssetError.badResponse
+    inFlightOperations += 1
+    defer {
+      inFlightOperations -= 1
+      Task { [weak self] in await self?.notifyWaitersIfIdle() }
     }
-    guard let metadata = try await ModelFileMetadata.fromHuggingFace(url)
-    else {
+    guard UUID(uuidString: id) != nil else {
+      throw ModelAssetError.invalidRequest("Background download id must be a UUID string.")
+    }
+    guard url.scheme == "https" else {
+      throw ModelAssetError.invalidRequest("Background downloads require an HTTPS URL.")
+    }
+    guard ModelFileChecksum.isHubResolveURL(url) else {
+      throw ModelAssetError.invalidRequest(
+        "Background downloads require a Hugging Face /resolve/ URL.")
+    }
+    // Re-starting an identical job whose revision is pinned to an
+    // immutable commit SHA (or which already completed) needs no network:
+    // relaunch resumes it, clearing any cancellation so retained parts are
+    // reused. Mutable refs (`main`, branches, tags) fall through to the
+    // HEAD comparison below so an upstream move is detected.
+    if let existing = jobs[id], existing.url == url, existing.error == nil,
+      !verifying.contains(id), Self.isPinnedRevision(url) || existing.ready
+    {
+      if existing.cancelled == true {
+        jobs[id]?.cancelled = nil
+        try save()
+      }
+      await resume()
+      return
+    }
+    let metadata: ModelFileMetadata?
+    do {
+      metadata = try await metadataResolver(url)
+    } catch let error as URLError where error.code == .cancelled {
+      throw CancellationError()
+    }
+    guard let metadata else {
       throw ModelDownloadIntegrityError.missingChecksum
     }
     let sha256Value: String
@@ -190,28 +301,110 @@ public final class BackgroundModelFileDownloads: NSObject {
     }
     // Used only to plan ranges and report progress, never to verify the file.
     let transferBytes = metadata.sizeBytes ?? 0
-    guard !verifying.contains(id) else { return }
+    guard !verifying.contains(id) else {
+      throw ModelAssetError.alreadyDownloading(id)
+    }
     if let existing = jobs[id], existing.url == url, existing.sha256 == sha256Value,
       existing.gitBlobSHA1 == gitBlobValue, existing.error == nil
     {
+      // Identical job (including a cancelled one): resume in place so
+      // downloaded parts are retained instead of being cleaned up below.
+      if existing.cancelled == true {
+        jobs[id]?.cancelled = nil
+        try save()
+      }
       await resume()
       return
     }
     let active = await session.allTasks
     guard !active.contains(where: { DownloadKey($0.taskDescription)?.id == id }) else {
-      throw ModelAssetError.badResponse
+      throw ModelAssetError.alreadyDownloading(id)
     }
+    // An existing legacy job (generation nil, effective 0) counts as 0,
+    // so its replacement is generation 1 and stale gen-0 events miss it.
+    let generationBase = jobs[id].map { $0.generation ?? 0 } ?? retiredGenerations[id] ?? -1
+    let generation = generationBase &+ 1
     cleanup(id)
     let job = Job(
-      id: id, url: url, bytes: transferBytes, sha256: sha256Value, gitBlobSHA1: gitBlobValue)
+      id: id, url: url, bytes: transferBytes, sha256: sha256Value, gitBlobSHA1: gitBlobValue,
+      generation: generation)
     jobs[id] = job
-    try save()
+    retiredGenerations[id] = generation
+    do {
+      try save()
+      try saveRetiredGenerations()
+    } catch {
+      // A persistence failure must not strand the installed job
+      // unscheduled behind a thrown error.
+      await schedule()
+      throw error
+    }
     onChange?(id, .downloading(0))
     await schedule()
   }
 
+  /// Cancels a job's transfers but keeps its record and downloaded parts,
+  /// so a later `start(id:from:)` with the same URL resumes cheaply.
+  /// (`remove(id:)` deletes the job and its files entirely.)
+  public func cancel(id: String) async throws {
+    guard let job = jobs[id] else {
+      throw ModelAssetError.invalidRequest("Unknown background download id.")
+    }
+    guard !job.ready else {
+      throw ModelAssetError.invalidRequest(
+        "Cannot cancel a download that is already complete; use remove(id:) to delete it.")
+    }
+    guard !verifying.contains(id) else {
+      throw ModelAssetError.invalidRequest(
+        "Cannot cancel a download while it is being verified.")
+    }
+    // Bump the generation first: completions from the tasks cancelled
+    // below carry the old generation and are ignored even after a later
+    // resume clears `cancelled`.
+    var updated = job
+    updated.cancelled = true
+    updated.error = nil
+    updated.generation = (updated.generation ?? 0) &+ 1
+    jobs[id] = updated
+    do {
+      try save()
+    } catch {
+      jobs[id] = job
+      throw error
+    }
+    for task in await session.allTasks where DownloadKey(task.taskDescription)?.id == id {
+      task.cancel()
+    }
+    receivedBytes = receivedBytes.filter { $0.key.id != id }
+    onChange?(id, .cancelled)
+    await notifyWaitersIfIdle()
+  }
+
+  /// A `/resolve/<40-hex-sha>/` URL names immutable bytes, so re-attaching
+  /// to its job never needs digest revalidation.
+  private static func isPinnedRevision(_ url: URL) -> Bool {
+    guard let resolve = url.pathComponents.firstIndex(of: "resolve"),
+      url.pathComponents.count > resolve + 1
+    else { return false }
+    return ModelFileChecksum.validHex(url.pathComponents[resolve + 1], length: 40)
+  }
+
+  /// Test seam: drives the same state transition as the system finishing
+  /// background events, without a real background session.
+  func simulateBackgroundEventsFinishedForTesting() {
+    eventsFinished = true
+    Task { await notifyWaitersIfIdle() }
+  }
+
   public func remove(id: String) async throws {
-    guard !verifying.contains(id) else { throw ModelAssetError.badResponse }
+    guard !verifying.contains(id) else {
+      throw ModelAssetError.invalidRequest(
+        "Cannot remove a download while it is being verified.")
+    }
+    if let removed = jobs[id] {
+      retiredGenerations[id] = removed.generation ?? 0
+      try saveRetiredGenerations()
+    }
     jobs[id] = nil
     try save()
     for task in await session.allTasks where DownloadKey(task.taskDescription)?.id == id {
@@ -221,17 +414,33 @@ public final class BackgroundModelFileDownloads: NSObject {
     receivedBytes = receivedBytes.filter { $0.key.id != id }
     cleanup(id)
     await schedule()
+    await notifyWaitersIfIdle()
+  }
+
+  private func saveRetiredGenerations() throws {
+    try JSONEncoder().encode(retiredGenerations).write(
+      to: directory.appendingPathComponent("generations.json"), options: .atomic)
   }
 
   /// Called from the app's public SwiftUI URLSession background task handler.
   /// Complete only after incoming files have been verified and callbacks sent.
+  /// Any number of concurrent callers may wait; all are resumed together.
   public func waitForBackgroundEvents() async {
     _ = session
-    if eventsFinished && verifying.isEmpty {
-      eventsFinished = false
-      return
+    // Level-based, not consumptive: once events have finished and no work
+    // remains in flight (verifying, preparing ranges, or live session
+    // tasks from a prior wake), every caller returns at once. Checking
+    // live tasks covers the second-wake case where the finished flag is
+    // still set from the previous cycle while transfers are running.
+    while true {
+      let hasLiveTasks = !(await session.allTasks.isEmpty)
+      if eventsFinished && verifying.isEmpty && preparing.isEmpty && !scheduling
+        && inFlightOperations == 0 && !hasLiveTasks
+      {
+        return
+      }
+      await withCheckedContinuation { eventWaiters.append($0) }
     }
-    await withCheckedContinuation { eventWaiter = $0 }
   }
 
   private func enqueue(_ job: Job, key: DownloadKey, part: Part?) {
@@ -242,7 +451,7 @@ public final class BackgroundModelFileDownloads: NSObject {
         "bytes=\(part.offset)-\(part.offset + part.length - 1)", forHTTPHeaderField: "Range")
     }
     let task = session.downloadTask(with: request)
-    task.taskDescription = key.description
+    task.taskDescription = key.taskDescription
     receivedBytes[key] = 0
     task.resume()
   }
@@ -255,19 +464,21 @@ public final class BackgroundModelFileDownloads: NSObject {
   private func schedule() async {
     guard !scheduling else { return }
     scheduling = true
-    defer { scheduling = false }
     let tasks = await session.allTasks
     let active = tasks.filter { $0.state == .running || $0.state == .suspended }
     let keys = Set(active.compactMap { DownloadKey($0.taskDescription) })
     var slots = max(0, maximumConcurrentRequests - active.count)
     for job in jobs.values.sorted(by: { $0.id < $1.id }) {
-      guard !job.ready, job.error == nil, !verifying.contains(job.id) else { continue }
+      guard !job.ready, job.error == nil, job.cancelled != true, !verifying.contains(job.id)
+      else { continue }
       if FileManager.default.fileExists(atPath: incoming(job.id).path) {
         verify(job.id)
         continue
       }
       // Retain the transport of a full-file request already in progress.
-      if keys.contains(.init(id: job.id, part: nil)) { continue }
+      if keys.contains(.init(id: job.id, part: nil, generation: job.generation ?? 0)) {
+        continue
+      }
       if job.rangeChecked != true, job.parts == nil {
         guard preparing.insert(job.id).inserted else { continue }
         Task { await prepare(job) }
@@ -280,7 +491,7 @@ public final class BackgroundModelFileDownloads: NSObject {
         }
         for index in parts.indices {
           guard slots > 0 else { break }
-          let key = DownloadKey(id: job.id, part: index)
+          let key = DownloadKey(id: job.id, part: index, generation: job.generation ?? 0)
           if !keys.contains(key), !partExists(job.id, index, length: parts[index].length),
             !FileManager.default.fileExists(atPath: key.incoming(in: directory).path)
           {
@@ -289,10 +500,13 @@ public final class BackgroundModelFileDownloads: NSObject {
           }
         }
       } else if slots > 0 {
-        enqueue(job, key: .init(id: job.id, part: nil), part: nil)
+        enqueue(
+          job, key: .init(id: job.id, part: nil, generation: job.generation ?? 0), part: nil)
         slots -= 1
       }
     }
+    scheduling = false
+    await notifyWaitersIfIdle()
   }
 
   private func prepare(_ job: Job) async {
@@ -307,9 +521,18 @@ public final class BackgroundModelFileDownloads: NSObject {
       }
     }
     preparing.remove(job.id)
-    guard let current = jobs[job.id], current.error == nil,
+    guard let current = jobs[job.id], current.error == nil, current.cancelled != true,
+      (current.generation ?? 0) == (job.generation ?? 0),
       current.url == job.url, current.sha256 == job.sha256, current.gitBlobSHA1 == job.gitBlobSHA1, current.bytes == job.bytes
-    else { return }
+    else {
+      // The job was cancelled, removed, or replaced while probing. The
+      // replacement (if any) was skipped by schedule() because this probe
+      // held `preparing`; reschedule now so it gets tasks, and wake any
+      // waiters if the system is now idle (e.g. plain cancel-during-probe).
+      await schedule()
+      await notifyWaitersIfIdle()
+      return
+    }
     jobs[job.id]?.parts = parts
     jobs[job.id]?.rangeChecked = true
     do { try save() } catch { fail(job.id, message: error.localizedDescription) }
@@ -345,12 +568,14 @@ public final class BackgroundModelFileDownloads: NSObject {
       await schedule()
     case .finished:
       eventsFinished = true
-      finishBackgroundHandler()
+      await notifyWaitersIfIdle()
     }
   }
 
   private func currentJob(_ key: DownloadKey) -> Job? {
-    guard let job = jobs[key.id], !job.ready, job.error == nil else { return nil }
+    guard let job = jobs[key.id], !job.ready, job.error == nil, job.cancelled != true,
+      (job.generation ?? 0) == key.generation
+    else { return nil }
     if let index = key.part {
       guard let parts = job.parts, parts.indices.contains(index) else { return nil }
     } else if job.parts != nil {
@@ -361,6 +586,13 @@ public final class BackgroundModelFileDownloads: NSObject {
 
   private func received(_ key: DownloadKey, response: DownloadResponse) async {
     let source = key.incoming(in: directory)
+    // A sibling part landing while verification is assembling/hashing
+    // must not touch the incoming file being read; drop it and let the
+    // post-verification schedule re-fetch anything actually missing.
+    guard !verifying.contains(key.id) else {
+      try? FileManager.default.removeItem(at: source)
+      return
+    }
     guard let job = currentJob(key) else {
       try? FileManager.default.removeItem(at: source)
       return
@@ -383,15 +615,38 @@ public final class BackgroundModelFileDownloads: NSObject {
           // replace all parts, but must still pass the full-file digest.
           jobs[key.id]?.parts = nil
           try save()
-          try FileManager.default.moveItem(at: source, to: incoming(key.id))
+          let canonical = incoming(key.id)
+          if FileManager.default.fileExists(atPath: canonical.path) {
+            try FileManager.default.removeItem(at: canonical)
+          }
+          try FileManager.default.moveItem(at: source, to: canonical)
           for task in await session.allTasks where DownloadKey(task.taskDescription)?.id == key.id {
             task.cancel()
+          }
+          // The job may have been replaced while suspended above; only
+          // verify if this generation is still the live one.
+          guard let current = jobs[key.id], (current.generation ?? 0) == key.generation,
+            current.error == nil, current.cancelled != true
+          else {
+            await schedule()
+            return
           }
           verify(key.id)
         } else {
           let part = parts[index]
           guard response.matches(part: part, total: job.bytes) else {
-            throw BackgroundModelDownloadError.invalidRange
+            // Range framing disagrees with the plan (mirrors do this):
+            // abandon parts and fall back to one full transfer, mirroring
+            // the foreground path. The full-file digest still gates ready.
+            jobs[key.id]?.parts = nil
+            jobs[key.id]?.rangeChecked = true
+            try save()
+            for task in await session.allTasks
+            where DownloadKey(task.taskDescription)?.id == key.id {
+              task.cancel()
+            }
+            await schedule()
+            return
           }
           guard size == Int(exactly: part.length) else {
             throw BackgroundModelDownloadError.sizeMismatch(actual: size, expected: part.length)
@@ -403,6 +658,15 @@ public final class BackgroundModelFileDownloads: NSObject {
           onChange?(key.id, .downloading(progress(job)))
         }
       } else {
+        // Promote generation-tagged staging to the canonical incoming
+        // path verify() reads (no-op for generation 0).
+        let canonical = incoming(key.id)
+        if source != canonical {
+          if FileManager.default.fileExists(atPath: canonical.path) {
+            try FileManager.default.removeItem(at: canonical)
+          }
+          try FileManager.default.moveItem(at: source, to: canonical)
+        }
         verify(key.id)
       }
     } catch {
@@ -419,11 +683,19 @@ public final class BackgroundModelFileDownloads: NSObject {
         let length = parts[index].length
         return sum
           + (partExists(job.id, index, length: length)
-            ? length : min(length, receivedBytes[.init(id: job.id, part: index)] ?? 0))
+            ? length
+            : min(
+              length,
+              receivedBytes[.init(id: job.id, part: index, generation: job.generation ?? 0)]
+                ?? 0))
       }
       return min(1, Double(total) / Double(job.bytes))
     }
-    return min(1, Double(receivedBytes[.init(id: job.id, part: nil)] ?? 0) / Double(job.bytes))
+    return min(
+      1,
+      Double(
+        receivedBytes[.init(id: job.id, part: nil, generation: job.generation ?? 0)] ?? 0)
+        / Double(job.bytes))
   }
 
   private func partURL(_ id: String, _ index: Int) -> URL {
@@ -437,19 +709,34 @@ public final class BackgroundModelFileDownloads: NSObject {
     for file
       in (try? FileManager.default.contentsOfDirectory(
         at: directory, includingPropertiesForKeys: nil)) ?? []
-    where file.lastPathComponent.hasPrefix(id + ".") {
+    where file.lastPathComponent.hasPrefix(id + ".")
+      || file.lastPathComponent.hasPrefix(id + "#") {
       if keepingPayload && file.lastPathComponent == id + ".payload" { continue }
       try? FileManager.default.removeItem(at: file)
     }
   }
-  private func finishBackgroundHandler() {
-    if eventsFinished && verifying.isEmpty {
-      eventWaiter?.resume()
-      eventWaiter = nil
-    }
+  /// Central idle notification: wakes every parked waiter exactly when
+  /// the system is quiescent — nothing verifying, preparing, scheduling,
+  /// or live in the session. Called at every quiescence transition
+  /// (schedule end, prepare exit, verify completion, finish event,
+  /// cancel/remove) so no exit path can strand a waiter or a replacement
+  /// job whose scheduling was skipped while a probe was in flight.
+  private func notifyWaitersIfIdle() async {
+    guard verifying.isEmpty, preparing.isEmpty, !scheduling, inFlightOperations == 0
+    else { return }
+    guard await session.allTasks.isEmpty else { return }
+    // Recheck after the suspension: work may have been inserted meanwhile.
+    guard verifying.isEmpty, preparing.isEmpty, !scheduling, inFlightOperations == 0
+    else { return }
+    eventsFinished = true
+    let waiters = eventWaiters
+    eventWaiters = []
+    for waiter in waiters { waiter.resume() }
   }
   private func verify(_ id: String) {
-    guard let job = jobs[id], !job.ready, job.error == nil, verifying.insert(id).inserted else {
+    guard let job = jobs[id], !job.ready, job.error == nil, job.cancelled != true,
+      verifying.insert(id).inserted
+    else {
       return
     }
     onChange?(id, .verifying)
@@ -500,6 +787,7 @@ public final class BackgroundModelFileDownloads: NSObject {
         if jobs[id] != nil {
           jobs[id]?.ready = true
           jobs[id]?.error = nil
+          jobs[id]?.cancelled = nil
           try save()
           cleanup(id, keepingPayload: true)
           verifiedThisSession.insert(id)
@@ -507,8 +795,8 @@ public final class BackgroundModelFileDownloads: NSObject {
         }
       } catch { fail(id, message: error.localizedDescription) }
       verifying.remove(id)
-      finishBackgroundHandler()
       await schedule()
+      await notifyWaitersIfIdle()
     }
   }
   private func fail(_ id: String, message: String) {
@@ -580,17 +868,29 @@ private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate, Send
 private struct DownloadKey: Hashable, Sendable {
   let id: String
   let part: Int?
-  init(id: String, part: Int?) {
+  let generation: Int
+  init(id: String, part: Int?, generation: Int = 0) {
     self.id = id
     self.part = part
+    self.generation = generation
   }
   init?(_ description: String?) {
     guard let description else { return nil }
-    let pieces = description.split(separator: ".", omittingEmptySubsequences: false)
+    var generation = 0
+    var base = description
+    if let hashIndex = description.lastIndex(of: "#") {
+      guard let parsed = Int(description[description.index(after: hashIndex)...]) else {
+        return nil
+      }
+      generation = parsed
+      base = String(description[..<hashIndex])
+    }
+    let pieces = base.split(separator: ".", omittingEmptySubsequences: false)
     guard pieces.count == 1 || pieces.count == 2, UUID(uuidString: String(pieces[0])) != nil else {
       return nil
     }
     id = String(pieces[0])
+    self.generation = generation
     if pieces.count == 2 {
       guard let index = Int(pieces[1]), index >= 0 else { return nil }
       part = index
@@ -598,9 +898,19 @@ private struct DownloadKey: Hashable, Sendable {
       part = nil
     }
   }
+  /// Filename stem (without generation) for staged files; `incoming(in:)`
+  /// appends the generation tag when generation > 0.
   var description: String { part.map { "\(id).\($0)" } ?? id }
+  /// `taskDescription` payload: filename stem plus `#<generation>` so
+  /// events can be matched to the job generation that enqueued them.
+  /// Pre-generation descriptions parse as generation 0.
+  var taskDescription: String { "\(description)#\(generation)" }
   func incoming(in directory: URL) -> URL {
-    directory.appendingPathComponent(description + ".incoming")
+    // Generation-tagged staging names keep a stale generation's delivery
+    // from overwriting/deleting the current generation's staged file.
+    // Generation 0 keeps the legacy filename exactly.
+    let stem = generation > 0 ? "\(description)#\(generation)" : description
+    return directory.appendingPathComponent(stem + ".incoming")
   }
 }
 
@@ -619,7 +929,7 @@ private struct DownloadResponse: Sendable {
   func matches(part: BackgroundModelFileDownloads.Part, total: Int64) -> Bool {
     guard let contentRange, contentRange.hasPrefix("bytes ") else { return false }
     let pieces = contentRange.dropFirst(6).split(separator: "/")
-    guard pieces.count == 2, Int64(pieces[1]) == total else { return false }
+    guard pieces.count == 2, pieces[1] == "*" || Int64(pieces[1]) == total else { return false }
     let bounds = pieces[0].split(separator: "-")
     guard bounds.count == 2, let start = Int64(bounds[0]), let end = Int64(bounds[1]) else {
       return false
@@ -640,7 +950,6 @@ private enum DownloadEvent: Sendable {
 private enum BackgroundModelDownloadError: LocalizedError {
   case response(DownloadResponse)
   case sizeMismatch(actual: Int?, expected: Int64)
-  case invalidRange
 
   var errorDescription: String? {
     switch self {
@@ -655,8 +964,6 @@ private enum BackgroundModelDownloadError: LocalizedError {
     case .sizeMismatch(let actual, let expected):
       return "Model download is incomplete: expected \(expected) bytes, received "
         + (actual.map(String.init) ?? "an unknown number of") + " bytes. Please retry."
-    case .invalidRange:
-      return "The server returned an unexpected byte range. Please retry the model download."
     }
   }
 }

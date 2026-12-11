@@ -4,10 +4,18 @@ import Foundation
 
 /// Shared immutable model bytes, with a hard link retained by each consuming app.
 /// Removing one app's link cannot invalidate another app's file or memory mapping.
+///
+/// `clientIdentifier` is the app-configured storage namespace: it keys this
+/// client's directory and salts local-file source keys. Apps that intend to
+/// share one directory configure the same identifier; everyone else uses a
+/// distinct one. No identifier is reserved by the hub.
 public struct SharedModelStorage: Sendable {
     private let containerURL: URL?
-    private let legacyDigest: @Sendable (URL) async throws -> String?
+    private let legacyDigest: @Sendable (URL) async throws -> ModelFileChecksum?
     public let clientIdentifier: String
+
+    /// Alias emphasizing the namespace role of `clientIdentifier`.
+    public var storageNamespace: String { clientIdentifier }
 
     public init(appGroupIdentifier: String, clientIdentifier: String) {
         self.init(
@@ -20,12 +28,12 @@ public struct SharedModelStorage: Sendable {
     public init(containerURL: URL?, clientIdentifier: String) {
         self.init(
             containerURL: containerURL, clientIdentifier: clientIdentifier,
-            legacyDigest: { try await Self.huggingFaceDigest($0) })
+            legacyDigest: { try await Self.huggingFaceChecksum($0) })
     }
 
     init(
         containerURL: URL?, clientIdentifier: String,
-        legacyDigest: @escaping @Sendable (URL) async throws -> String?
+        legacyDigest: @escaping @Sendable (URL) async throws -> ModelFileChecksum?
     ) {
         self.containerURL = containerURL?.appendingPathComponent(
             "Library/Application Support/SharedModels/v1", isDirectory: true)
@@ -35,6 +43,12 @@ public struct SharedModelStorage: Sendable {
 
     public var isAvailable: Bool { containerURL != nil }
 
+    /// This client's root (`Clients/<hash(clientIdentifier)>` in the shared
+    /// container). Append your own subfolder for app-specific content.
+    /// When shared storage is unavailable the fallback is returned verbatim,
+    /// so the fallback layout differs from the shared layout — callers that
+    /// need consistent private layout should pass a directory already
+    /// shaped like the one they want.
     public func directory(fallback: URL) -> URL {
         containerURL?.appendingPathComponent(
             "Clients/\(Self.key(clientIdentifier))", isDirectory: true)
@@ -60,7 +74,8 @@ public struct SharedModelStorage: Sendable {
 
     /// Reuse another app's download, or migrate a verified private download.
     /// Ordinary discovery skips busy assets; an explicit restore waits for their download.
-    public func prepare(
+    /// Internal machinery for `HuggingFaceModelAssetManager`; not public API.
+    func prepare(
         source: URL, legacyURL: URL, target: URL, restore: Bool = false
     ) async throws {
         guard isAvailable, Self.relativePath(target, in: directory(fallback: target)) != nil else {
@@ -83,22 +98,13 @@ public struct SharedModelStorage: Sendable {
             restore: restore)
     }
 
-    public func download(
-        source: URL, legacyURL: URL, target: URL,
-        fetch: @Sendable (URL) async throws -> Void
-    ) async throws {
-        try await download(
-            source: source, legacyURL: legacyURL, target: target,
-            checksum: try await ModelFileChecksum.fromHuggingFace(source), fetch: fetch)
-    }
-
     func download(
         source: URL, legacyURL: URL, target: URL,
         checksum: ModelFileChecksum?,
         fetch: @Sendable (URL) async throws -> Void
     ) async throws {
         guard isAvailable else { throw SharedModelStorageError.unavailable }
-        if ModelFileChecksum.isHubURL(source), checksum == nil {
+        if ModelFileChecksum.isHubHost(source), checksum == nil {
             throw ModelDownloadIntegrityError.missingChecksum
         }
         let key = sourceKey(source, legacyURL: legacyURL, target: target)
@@ -107,12 +113,17 @@ public struct SharedModelStorage: Sendable {
         try await prepareLocked(
             source: source, key: key, legacyURL: legacyURL, target: target,
             restore: true)
-        if isRegularFile(target) {
-            do {
-                try checksum?.verify(target)
+        if hasNonEmptyFile(target) {
+            if let checksum {
+                do {
+                    try await checksum.verify(offActor: target)
+                    return
+                } catch ModelDownloadIntegrityError.checksumMismatch
+                { /* Replace only after a verified transfer. */  }
+            } else {
+                try Task.checkCancellation()
                 return
-            } catch ModelDownloadIntegrityError.checksumMismatch
-            { /* Replace only after a verified transfer. */  }
+            }
         }
         let staging = try root().appendingPathComponent("Staging/\(key)")
         try FileManager.default.createDirectory(
@@ -122,22 +133,22 @@ public struct SharedModelStorage: Sendable {
         defer { try? FileManager.default.removeItem(at: staging) }
         try await fetch(staging)
         try Task.checkCancellation()
-        let blob = try Self.fingerprint(staging)
+        let blob = try await Self.fingerprintOffActor(staging)
         if case .sha256(let expected) = checksum {
             guard blob.digest == expected else {
                 throw ModelDownloadIntegrityError.checksumMismatch(
                     file: target.lastPathComponent, expected: expected, actual: blob.digest)
             }
-        } else {
-            try checksum?.verify(staging)
+        } else if let checksum {
+            try await checksum.verify(offActor: staging)
         }
-        try await publish(staging, key: key, target: target, blob: blob)
+        try await publish(staging, key: key, target: target, knownBlob: blob)
     }
 
     private func recoverPublishedTarget(
         key: String, legacyURL: URL, target: URL
     ) async throws -> Bool {
-        if isRegularFile(target) {
+        if hasNonEmptyFile(target) {
             // Recover a crash between publishing the link and its reference.
             if try read(Reference.self, at: referenceURL(for: target)) == nil {
                 try await publish(target, key: key, target: target)
@@ -146,7 +157,7 @@ public struct SharedModelStorage: Sendable {
             // the private copy. Never remove that copy based on size alone.
             if legacyURL != target, isRegularFile(legacyURL),
                 let reference = try read(Reference.self, at: referenceURL(for: target)),
-                try Self.fingerprint(legacyURL).digest == reference.blob.digest
+                try await Self.fingerprintOffActor(legacyURL).digest == reference.blob.digest
             {
                 try FileManager.default.removeItem(at: legacyURL)
             }
@@ -155,7 +166,10 @@ public struct SharedModelStorage: Sendable {
         return false
     }
 
-    public func remove(_ target: URL) async throws {
+    /// Internal: manager-driven removal only. The unavailable/outside-client
+    /// branch deletes plain files for legacy private layouts; exposing that
+    /// as public API would let any caller delete arbitrary paths.
+    func remove(_ target: URL) async throws {
         guard isAvailable, Self.relativePath(target, in: directory(fallback: target)) != nil else {
             if FileManager.default.fileExists(atPath: target.path) {
                 try FileManager.default.removeItem(at: target)
@@ -197,7 +211,7 @@ public struct SharedModelStorage: Sendable {
         if FileManager.default.fileExists(atPath: tombstone.path) {
             // A file copied back into this client's directory explicitly restores
             // a local asset. Remote discovery must still respect removals.
-            guard restore || (source.isFileURL && isRegularFile(target))
+            guard restore || (source.isFileURL && hasNonEmptyFile(target))
             else { return }
             try FileManager.default.removeItem(at: tombstone)
         }
@@ -206,48 +220,89 @@ public struct SharedModelStorage: Sendable {
         {
             return
         }
-        if isRegularFile(legacyURL) {
+        if hasNonEmptyFile(legacyURL) {
             if source.isFileURL {
                 try await publish(legacyURL, key: key, target: target)
                 return
             }
             // Legacy paths omit revisions. A size match or a hash of those bytes
             // cannot establish provenance; compare with this source's known digest.
-            let expectedDigest: String?
+            // Indexed blobs are always SHA-256 fingerprints. A Hub lookup may
+            // instead yield a Git blob SHA-1 for non-LFS files, which the
+            // fingerprint can never equal — verify with the checksum itself
+            // so both digest families can migrate.
             if let indexed = try read(Blob.self, at: indexURL(key)) {
-                expectedDigest = indexed.digest
-            } else {
-                expectedDigest = try? await legacyDigest(source)
-            }
-            try Task.checkCancellation()
-            if let expectedDigest {
-                let blob = try Self.fingerprint(legacyURL)
-                if blob.digest == expectedDigest {
-                    try await publish(legacyURL, key: key, target: target, blob: blob)
+                try Task.checkCancellation()
+                let blob = try await Self.fingerprintOffActor(legacyURL)
+                if blob.digest == indexed.digest {
+                    try await publish(legacyURL, key: key, target: target, knownBlob: blob)
                     return
+                }
+            } else {
+                // Cancellation must not collapse into "no checksum": the
+                // caller (often a download) would otherwise continue and
+                // could report success despite being cancelled.
+                let legacyChecksum: ModelFileChecksum?
+                do {
+                    legacyChecksum = try await legacyDigest(source)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    legacyChecksum = nil
+                }
+                if let checksum = legacyChecksum {
+                    try Task.checkCancellation()
+                    do {
+                        try await checksum.verify(offActor: legacyURL)
+                        let blob = try await Self.fingerprintOffActor(legacyURL)
+                        try await publish(legacyURL, key: key, target: target, knownBlob: blob)
+                        return
+                    } catch ModelDownloadIntegrityError.checksumMismatch {
+                        // Different bytes at the legacy path: not this revision.
+                    }
                 }
             }
         }
         let metadata = try await lock("metadata")
         defer { metadata.unlock() }
         if let blob = try read(Blob.self, at: indexURL(key)),
-            isRegularFile(try blobURL(blob))
+            hasNonEmptyFile(try blobURL(blob))
         {
             try retain(blob, key: key, target: target)
         }
     }
 
-    private func publish(_ source: URL, key: String, target: URL, blob: Blob? = nil) async throws {
+    private func publish(_ source: URL, key: String, target: URL, knownBlob: Blob? = nil)
+        async throws
+    {
         // Hash in bounded chunks before taking the metadata lock. Equal-sized but
         // different revisions must never be mistaken for the same model bytes.
-        let blob = try blob ?? Self.fingerprint(source)
+        let blob: Blob
+        if let knownBlob {
+            blob = knownBlob
+        } else {
+            blob = try await Self.fingerprintOffActor(source)
+        }
         try Task.checkCancellation()
+        let destination = try blobURL(blob)
+        // Fingerprint an existing destination BEFORE the metadata lock:
+        // hashing multi-GB blobs under the global lock stalls every other
+        // client's publish/remove. The destination is content-addressed
+        // by digest, so a concurrent identical publish writes the same
+        // bytes and the pre-lock verdict stays valid.
+        var existingMatches = false
+        if isRegularFile(destination) {
+            existingMatches =
+                try await Self.fingerprintOffActor(destination).digest == blob.digest
+        }
         let metadata = try await lock("metadata")
         defer { metadata.unlock() }
-        let destination = try blobURL(blob)
-        let existingMatches =
-            try isRegularFile(destination)
-            && Self.fingerprint(destination).digest == blob.digest
+        // The pre-lock verdict can go stale if another client collected
+        // the canonical blob in between; a cheap existence recheck under
+        // the lock keeps retain() from throwing on a vanished blob.
+        if existingMatches && !isRegularFile(destination) {
+            existingMatches = false
+        }
         if !existingMatches {
             try FileManager.default.createDirectory(
                 at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -256,9 +311,10 @@ public struct SharedModelStorage: Sendable {
             defer { try? FileManager.default.removeItem(at: staging) }
             try FileManager.default.copyItem(at: source, to: staging)
             if FileManager.default.fileExists(atPath: destination.path) {
-                try FileManager.default.removeItem(at: destination)
+                _ = try FileManager.default.replaceItemAt(destination, withItemAt: staging)
+            } else {
+                try FileManager.default.moveItem(at: staging, to: destination)
             }
-            try FileManager.default.moveItem(at: staging, to: destination)
             try FileManager.default.setAttributes(
                 [.posixPermissions: 0o444], ofItemAtPath: destination.path)
         }
@@ -340,6 +396,17 @@ public struct SharedModelStorage: Sendable {
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: url, options: .atomic)
     }
+    /// Presence rule matching the manager's: a regular file with content.
+    /// An empty placeholder is never a usable model and must not be
+    /// reused, recovered, or published as one.
+    private func hasNonEmptyFile(_ url: URL) -> Bool {
+        guard isRegularFile(url),
+            let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+            (attributes[.size] as? NSNumber)?.int64Value ?? 0 > 0
+        else { return false }
+        return true
+    }
+
     private func isRegularFile(_ url: URL) -> Bool {
         guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
             attributes[.type] as? FileAttributeType == .typeRegular
@@ -355,42 +422,24 @@ public struct SharedModelStorage: Sendable {
         SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    static func huggingFaceDigest(
+    /// The one Hub metadata lookup, shared with the download paths so host
+    /// recognition and digest parsing cannot drift apart.
+    static func huggingFaceChecksum(
         _ source: URL, configuration: URLSessionConfiguration = .ephemeral
-    ) async throws -> String? {
-        let components = source.pathComponents
-        guard source.scheme == "https", let host = source.host?.lowercased(),
-            host == "huggingface.co" || host.hasSuffix(".huggingface.co"),
-            let resolveIndex = components.firstIndex(of: "resolve"), resolveIndex > 1,
-            components.count > resolveIndex + 2
-        else {
-            return nil
+    ) async throws -> ModelFileChecksum? {
+        try await ModelFileMetadata.fromHuggingFace(source, configuration: configuration)?.checksum
+    }
+    /// Fingerprints without occupying the caller's (usually actor) executor:
+    /// multi-gigabyte hashing is seconds of synchronous file IO.
+    static func fingerprintOffActor(_ url: URL) async throws -> Blob {
+        let task = Task.detached(priority: .utility) { try Self.fingerprint(url) }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
         }
-        // The Hub's redirect contains the LFS SHA-256. Following it loses that
-        // metadata and can expose a CDN ETag with a different meaning.
-        let session = URLSession(
-            configuration: configuration, delegate: ModelDigestRedirectDelegate(),
-            delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        var request = URLRequest(url: source, cachePolicy: .reloadIgnoringLocalCacheData)
-        request.httpMethod = "HEAD"
-        request.timeoutInterval = 10
-        let (_, response) = try await session.data(for: request)
-        guard let response = response as? HTTPURLResponse else { return nil }
-        return huggingFaceDigest(in: response)
     }
 
-    static func huggingFaceDigest(in response: HTTPURLResponse) -> String? {
-        guard (200..<400).contains(response.statusCode),
-            let etag = response.value(forHTTPHeaderField: "X-Linked-Etag")
-                ?? response.value(forHTTPHeaderField: "ETag")
-        else { return nil }
-        let digest = etag.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
-        guard digest.count == 64,
-            digest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
-        else { return nil }
-        return digest
-    }
     static func fingerprint(_ url: URL) throws -> Blob {
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
@@ -425,16 +474,6 @@ public struct SharedModelStorage: Sendable {
         values.isExcludedFromBackup = true
         try rootURL.setResourceValues(values)
         return url
-    }
-}
-
-private final class ModelDigestRedirectDelegate: NSObject, URLSessionTaskDelegate {
-    func urlSession(
-        _ session: URLSession, task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
-        completionHandler: @escaping @Sendable (URLRequest?) -> Void
-    ) {
-        completionHandler(nil)
     }
 }
 

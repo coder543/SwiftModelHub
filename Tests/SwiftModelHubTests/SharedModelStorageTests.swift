@@ -54,21 +54,20 @@ struct SharedModelStorageTests {
             legacyDigest: { source in
                 let configuration = URLSessionConfiguration.ephemeral
                 configuration.protocolClasses = [LegacyMetadataURLProtocol.self]
-                return try await SharedModelStorage.huggingFaceDigest(
+                return try await SharedModelStorage.huggingFaceChecksum(
                     source, configuration: configuration)
             })
         let model = ModelAsset(
             id: "legacy", displayName: "Legacy", quantization: "Q4",
             fileName: "model.\(fileExtension)",
             downloadURL: URL(
-                string: "https://huggingface.co/test/repo/resolve/pinned/model.\(fileExtension)")!,
-            expectedFileSizeBytes: 4)
+                string: "https://huggingface.co/test/repo/resolve/pinned/model.\(fileExtension)")!)
         let oldManager = HuggingFaceModelAssetManager(applicationSupportDirectory: privateDirectory)
         let legacy = await oldManager.localModelURL(for: model)
         try put(Data([1, 2, 3, 4]), at: legacy)
         let manager = HuggingFaceModelAssetManager(
             applicationSupportDirectory: privateDirectory, sharedStorage: storage)
-        #expect(await manager.status(for: model).isReady)
+        #expect(await manager.status(for: model).isComplete)
         let migrated = await manager.localModelURL(for: model)
         #expect(try Data(contentsOf: migrated) == Data([1, 2, 3, 4]))
         #expect(!FileManager.default.fileExists(atPath: legacy.path))
@@ -76,7 +75,7 @@ struct SharedModelStorageTests {
             applicationSupportDirectory: root.appendingPathComponent("second"),
             sharedStorage: .init(
                 containerURL: root.appendingPathComponent("group"), clientIdentifier: "second"))
-        #expect(await second.status(for: model).isReady)
+        #expect(await second.status(for: model).isComplete)
         #expect(try inode(migrated) == inode(await second.localModelURL(for: model)))
     }
 
@@ -90,7 +89,7 @@ struct SharedModelStorageTests {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [LegacyMetadataURLProtocol.self]
         #expect(
-            try await SharedModelStorage.huggingFaceDigest(
+            try await SharedModelStorage.huggingFaceChecksum(
                 URL(string: source)!, configuration: configuration) == nil)
     }
 
@@ -123,7 +122,7 @@ struct SharedModelStorageTests {
             id: "model", displayName: "Model", quantization: "Q4", fileName: "model.gguf",
             downloadURL: URL(
                 string: "https://huggingface.co/test/repo/resolve/\(revision)/model.gguf")!,
-            expectedFileSizeBytes: 4, expectedProjectorFileSizeBytes: projector == nil ? nil : 4,
+            projectorIsRequired: projector != nil,
             multimodalProjector: projector)
     }
 
@@ -144,7 +143,7 @@ struct SharedModelStorageTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let firstStore = SharedModelStorage(
             containerURL: root.appendingPathComponent("group"), clientIdentifier: "first",
-            legacyDigest: { _ in Self.digest(Data([1, 2, 3, 4])) })
+            legacyDigest: { _ in try ModelFileChecksum(sha256: Self.digest(Data([1, 2, 3, 4]))) })
         let secondStore = SharedModelStorage(
             containerURL: root.appendingPathComponent("group"), clientIdentifier: "second")
         let first = HuggingFaceModelAssetManager(
@@ -161,8 +160,8 @@ struct SharedModelStorageTests {
         let secondLegacy = root.appendingPathComponent("second/Models/test/repo/model.gguf")
         try put(Data([1, 2, 3, 4]), at: firstLegacy)
         try put(Data([1, 2, 3, 4]), at: secondLegacy)
-        #expect(await first.status(for: asset).isReady)
-        #expect(await second.status(for: asset).isReady)
+        #expect(await first.status(for: asset).isComplete)
+        #expect(await second.status(for: asset).isComplete)
         let firstURL = await first.localModelURL(for: asset)
         let secondURL = await second.localModelURL(for: asset)
         #expect(firstURL != secondURL)
@@ -175,12 +174,12 @@ struct SharedModelStorageTests {
                 == 3)
 
         try await first.deleteLanguageModel(asset)
-        #expect(!(await first.status(for: asset).isReady))  // Refresh must not undo a removal.
-        #expect(await second.status(for: asset).isReady)
+        #expect(!(await first.status(for: asset).isComplete))  // Refresh must not undo a removal.
+        #expect(await second.status(for: asset).isComplete)
         #expect(try Data(contentsOf: secondURL) == Data([1, 2, 3, 4]))
         // Explicitly adding it again reuses the other app's bytes without networking.
         try await first.downloadLanguageModel(asset) { _ in }
-        #expect(await first.status(for: asset).isReady)
+        #expect(await first.status(for: asset).isComplete)
         #expect(try inode(firstURL) == inode(secondURL))
         try await first.deleteLanguageModel(asset)
         try await second.deleteLanguageModel(asset)
@@ -238,7 +237,8 @@ struct SharedModelStorageTests {
             legacyDigest: { source in
                 #expect(source == requested)
                 if verification == "offline" { throw URLError(.notConnectedToInternet) }
-                return verification == "missing" ? nil : Self.digest(requestedBytes)
+                if verification == "missing" { return nil }
+                return try ModelFileChecksum(sha256: Self.digest(requestedBytes))
             })
         let second = SharedModelStorage(containerURL: root, clientIdentifier: "second")
         let target = first.localURL(
@@ -277,7 +277,7 @@ struct SharedModelStorageTests {
         #expect(try Data(contentsOf: legacy) == oldBytes)
     }
 
-    @Test func huggingFaceMetadataRequiresASHA256Digest() throws {
+    @Test func huggingFaceMetadataParsesSHA256Digest() throws {
         let url = model().downloadURL
         let digest = Self.digest(Data([1, 2, 3, 4]))
         for status in [200, 302] {
@@ -285,19 +285,19 @@ struct SharedModelStorageTests {
                 HTTPURLResponse(
                     url: url, statusCode: status, httpVersion: nil,
                     headerFields: ["X-Linked-Etag": "\"\(digest)\"", "ETag": "pointer-sha1"]))
-            #expect(SharedModelStorage.huggingFaceDigest(in: response) == digest)
+            #expect(ModelFileChecksum.fromHuggingFace(response) == .sha256(digest))
         }
         for etag in ["pointer-sha1", String(repeating: "g", count: 64), "W/\"\(digest)\"", ""] {
             let response = try #require(
                 HTTPURLResponse(
                     url: url, statusCode: 200, httpVersion: nil, headerFields: ["ETag": etag]))
-            #expect(SharedModelStorage.huggingFaceDigest(in: response) == nil)
+            #expect(ModelFileChecksum.fromHuggingFace(response) == nil)
         }
         let failure = try #require(
             HTTPURLResponse(
                 url: url, statusCode: 404, httpVersion: nil, headerFields: ["X-Linked-Etag": digest]
             ))
-        #expect(SharedModelStorage.huggingFaceDigest(in: failure) == nil)
+        #expect(ModelFileChecksum.fromHuggingFace(failure) == nil)
     }
 
     @Test func concurrentClientsOnlyFetchOnce() async throws {
@@ -376,9 +376,9 @@ struct SharedModelStorageTests {
         #expect(await completed.count == 1)
         signalRelease.finish()
         try await download.value
-        #expect(await query.value.first?.isReady == false)
+        #expect(await query.value.first?.isComplete == false)
         // A later refresh adopts the now-published file without another fetch.
-        #expect(await manager.status(for: asset).isReady)
+        #expect(await manager.status(for: asset).isComplete)
         #expect(try inode(await manager.localModelURL(for: asset)) == inode(target))
     }
 
@@ -396,7 +396,7 @@ struct SharedModelStorageTests {
         let asset = try #require(discovered.first)
         #expect(discovered.count == 1)
         #expect(try inode(await manager.localModelURL(for: asset)) == inode(target))
-        if queryStatus { #expect(await manager.status(for: asset).isReady) }
+        if queryStatus { #expect(await manager.status(for: asset).isComplete) }
         try await manager.deleteLanguageModel(asset)
         #expect(!FileManager.default.fileExists(atPath: target.path))
         #expect(await manager.discoveredLocalModels(excluding: []).isEmpty)
@@ -406,7 +406,7 @@ struct SharedModelStorageTests {
         // Copying a replacement to the same path must restore ownership, even
         // after a refresh has observed the previous file's deletion.
         try put(Data([4, 3, 2, 1]), at: target)
-        if queryStatus { #expect(await manager.status(for: asset).isReady) }
+        if queryStatus { #expect(await manager.status(for: asset).isComplete) }
         let restored = try #require(await manager.discoveredLocalModels(excluding: []).first)
         #expect(restored.id == asset.id)
         #expect(try Data(contentsOf: target) == Data([4, 3, 2, 1]))
@@ -429,7 +429,7 @@ struct SharedModelStorageTests {
             let asset = ModelAsset(
                 id: target.path, displayName: "Local", quantization: "Q4",
                 fileName: target.lastPathComponent, downloadURL: target)
-            #expect(await manager.status(for: asset).isReady)
+            #expect(await manager.status(for: asset).isComplete)
             let links =
                 try FileManager.default.attributesOfItem(atPath: target.path)[.referenceCount]
                 as? NSNumber
@@ -545,9 +545,10 @@ struct SharedModelStorageTests {
             sharedStorage: .init(
                 containerURL: root.appendingPathComponent("group"), clientIdentifier: "first",
                 legacyDigest: { source in
-                    Self.digest(
-                        source.lastPathComponent == "mmproj.gguf"
-                            ? Data([5, 6, 7, 8]) : Data([1, 2, 3, 4]))
+                    try ModelFileChecksum(
+                        sha256: Self.digest(
+                            source.lastPathComponent == "mmproj.gguf"
+                                ? Data([5, 6, 7, 8]) : Data([1, 2, 3, 4])))
                 }))
         let second = HuggingFaceModelAssetManager(
             applicationSupportDirectory: root.appendingPathComponent("second"),
@@ -567,11 +568,80 @@ struct SharedModelStorageTests {
         #expect(await second.status(for: asset).multimodalProjectorURL == secondProjector)
         #expect(try Data(contentsOf: secondProjector) == Data([5, 6, 7, 8]))
     }
+
+    @Test func hubMetadataProbeNormalizesCancellation() async throws {
+        // URLSession surfaces cancellation as URLError(-999), not
+        // CancellationError; the metadata boundary must normalize it so
+        // every caller sees the one documented spelling.
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [DelayedMetadataURLProtocol.self]
+        let source = URL(string: "https://huggingface.co/test/repo/resolve/main/model.gguf")!
+        let task = Task {
+            try await SharedModelStorage.huggingFaceChecksum(source, configuration: configuration)
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        task.cancel()
+        do {
+            _ = try await task.value
+            Issue.record("Expected cancellation during metadata probe")
+        } catch is CancellationError {
+        }
+    }
+
+    @Test func gitBlobLegacyFileMigratesAfterBlobVerification() async throws {
+        // Non-LFS legacy files carry a Git blob SHA-1, which can never equal
+        // a SHA-256 fingerprint; migration must verify via the checksum.
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bytes = Data([1, 2, 3, 4])
+        var blobHash = Insecure.SHA1()
+        blobHash.update(data: Data("blob \(bytes.count)\0".utf8))
+        blobHash.update(data: bytes)
+        let blobDigest = blobHash.finalize().map { String(format: "%02x", $0) }.joined()
+        let storage = SharedModelStorage(
+            containerURL: root.appendingPathComponent("group"), clientIdentifier: "first",
+            legacyDigest: { _ in .gitBlobSHA1(blobDigest) })
+        let source = URL(string: "https://huggingface.co/test/repo/resolve/pinned/model.gguf")!
+        let legacy = root.appendingPathComponent("old/model.gguf")
+        try put(bytes, at: legacy)
+        let target = storage.localURL(
+            source: source, legacyURL: legacy,
+            legacyDirectory: legacy.deletingLastPathComponent())
+        try await storage.prepare(source: source, legacyURL: legacy, target: target)
+        #expect(try Data(contentsOf: target) == bytes)
+        #expect(!FileManager.default.fileExists(atPath: legacy.path))
+    }
 }
 
 private actor FetchCounter {
     private(set) var count = 0
     func increment() { count += 1 }
+}
+
+private final class DelayedMetadataURLProtocol: URLProtocol, @unchecked Sendable {
+    private let lock = NSLock()
+    private var stopped = false
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self else { return }
+            let isStopped = lock.withLock { stopped }
+            guard !isStopped, let url = request.url else { return }
+            let digest = SHA256.hash(data: Data([1, 2, 3, 4])).map { String(format: "%02x", $0) }
+                .joined()
+            guard
+                let response = HTTPURLResponse(
+                    url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+                    headerFields: ["X-Linked-Etag": "\"\(digest)\"", "Content-Length": "4"])
+            else { return }
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocolDidFinishLoading(self)
+        }
+    }
+    override func stopLoading() {
+        lock.withLock { stopped = true }
+    }
 }
 
 private final class LegacyMetadataURLProtocol: URLProtocol, @unchecked Sendable {

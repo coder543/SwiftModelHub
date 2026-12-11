@@ -6,6 +6,11 @@ public struct HuggingFaceModelUpdate: Sendable, Equatable {
     public let revision: String
     public let changedFiles: [String]
     public var isAvailable: Bool { !changedFiles.isEmpty }
+
+    public init(revision: String, changedFiles: [String]) {
+        self.revision = revision
+        self.changedFiles = changedFiles
+    }
 }
 
 /// Checks installed payloads against one current Hub snapshot. A private local
@@ -59,24 +64,31 @@ public actor HuggingFaceModelUpdates {
     /// directory. Nil selects every runtime file within that prefix. Callers
     /// downloading one file from a larger repo should supply `paths`.
     public func check(repository: String, directory: URL, prefix: String = "",
-                      paths: Set<String>? = nil, roots: Set<String>? = nil) async throws -> HuggingFaceModelUpdate {
+                      paths: Set<String>? = nil, roots: Set<String>? = nil,
+                      honoringLocalEvaluationReceipt: Bool = true) async throws -> HuggingFaceModelUpdate {
         guard Self.safePath(repository), repository.split(separator: "/").count == 2,
               prefix.isEmpty || (prefix.hasSuffix("/") && Self.safePath(String(prefix.dropLast()))),
               paths?.allSatisfy(Self.safePath) != false, roots?.allSatisfy(Self.safePath) != false else {
-            throw ModelAssetError.badResponse
+            throw ModelAssetError.invalidRepository(repository)
         }
-        var components = URLComponents(string: "https://huggingface.co/api/models/\(repository)/revision/main")!
-        components.queryItems = [URLQueryItem(name: "blobs", value: "true")]
+        guard let apiURL = HuggingFaceSnapshot.apiURL(repository: repository, revision: "main") else {
+            throw ModelAssetError.invalidRepository(repository)
+        }
         let session = URLSession(configuration: configuration)
         defer { session.invalidateAndCancel() }
-        var request = URLRequest(url: components.url!, cachePolicy: .reloadIgnoringLocalCacheData)
+        var request = URLRequest(url: apiURL, cachePolicy: .reloadIgnoringLocalCacheData)
         request.timeoutInterval = 30
-        let (data, response) = try await session.data(for: request)
-        guard let response = response as? HTTPURLResponse, response.statusCode == 200 else {
-            throw ModelAssetError.badResponse
+        let (data, response) = try await normalizeCancellationError {
+            try await session.data(for: request)
+        }
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw ModelAssetError.invalidResponse
+        }
+        guard httpResponse.statusCode == 200 else {
+            throw ModelDownloadHTTPResponse.httpError(httpResponse)
         }
         let snapshot = try JSONDecoder().decode(Snapshot.self, from: data)
-        guard ModelFileChecksum.validHex(snapshot.sha, length: 40) else { throw ModelAssetError.badResponse }
+        guard ModelFileChecksum.validHex(snapshot.sha, length: 40) else { throw ModelAssetError.invalidResponse }
         var seen = Set<String>(), changed: [String] = []
         var remoteFiles: [String: String] = [:]
         for file in snapshot.siblings where file.rfilename.hasPrefix(prefix) {
@@ -84,7 +96,7 @@ public actor HuggingFaceModelUpdates {
             guard Self.isRuntimeFile(path), paths?.contains(path) != false,
                   roots.map({ roots in roots.contains { path == $0 || path.hasPrefix($0 + "/") } }) != false else { continue }
             guard Self.safePath(path), seen.insert(path).inserted, let size = file.size, size >= 0 else {
-                throw ModelAssetError.badResponse
+                throw ModelAssetError.invalidResponse
             }
             let checksum: ModelFileChecksum
             if let sha = file.lfs?.sha256 { checksum = try ModelFileChecksum(sha256: sha) }
@@ -106,7 +118,7 @@ public actor HuggingFaceModelUpdates {
                 continue
             }
             do {
-                try checksum.verify(local)
+                try await checksum.verify(offActor: local)
                 fingerprints[key] = Fingerprint(size: bytes, modified: modified, created: created, digest: expected)
             } catch is CancellationError { throw CancellationError() }
             catch ModelDownloadIntegrityError.checksumMismatch(_, _, let actual) {
@@ -114,7 +126,7 @@ public actor HuggingFaceModelUpdates {
                 fingerprints[key] = Fingerprint(size: bytes, modified: modified, created: created, digest: actual)
             }
         }
-        guard !seen.isEmpty || paths?.isEmpty == false else { throw ModelAssetError.badResponse }
+        guard !seen.isEmpty || paths?.isEmpty == false else { throw ModelAssetError.invalidResponse }
         // An explicitly selected file disappearing is meaningful too.
         if let paths {
             changed += paths.filter { Self.isRuntimeFile($0) && !seen.contains($0) }
@@ -126,7 +138,8 @@ public actor HuggingFaceModelUpdates {
             try? FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? JSONEncoder().encode(fingerprints).write(to: cacheURL, options: .atomic)
         }
-        if let data = try? Data(contentsOf: directory.appendingPathComponent(".hf-local-evaluation.json")),
+        if honoringLocalEvaluationReceipt,
+           let data = try? Data(contentsOf: directory.appendingPathComponent(".hf-local-evaluation.json")),
            let local = try? JSONDecoder().decode(LocalEvaluation.self, from: data),
            local.repository == repository, local.prefix == prefix,
            local.upstreamRuntimeFiles == remoteFiles {
@@ -143,6 +156,7 @@ public actor HuggingFaceModelUpdates {
 
     private static func safePath(_ path: String) -> Bool {
         !path.isEmpty && !path.contains("\\") && !path.contains(":") && !path.contains("%")
+            && !path.unicodeScalars.contains(where: { $0.properties.generalCategory == .control })
             && path.split(separator: "/", omittingEmptySubsequences: false)
                 .allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
     }

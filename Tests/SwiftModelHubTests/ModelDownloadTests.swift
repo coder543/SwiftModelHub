@@ -1,6 +1,6 @@
 //
 //  HuggingFaceModelDownloadTests.swift
-//  CompendiumTests
+//  SwiftModelHubTests
 //
 //  Exercises the model-download paths of HuggingFaceModelAssetManager against a
 //  local HTTP server, including parallel range-chunk reassembly and fallback to
@@ -247,15 +247,15 @@ struct HuggingFaceModelDownloadTests {
             id: "model", displayName: "Model", quantization: "Test", fileName: primaryName,
             downloadURL: primary,
             additionalShards: [
-                .init(downloadURL: shard, expectedFileSizeBytes: Int64(payload.count))
+                .init(downloadURL: shard)
             ])
 
         try await manager.downloadLanguageModel(mainOnly) { _ in }
         let target = await manager.localModelURL(for: bundle)
-        #expect(await manager.status(for: bundle).state == .needsUpdate(target))
+        #expect(await manager.status(for: bundle).state == .incomplete(target))
         var progress: ModelDownloadProgress?
         try await manager.downloadLanguageModel(bundle) { progress = $0 }
-        #expect(await manager.status(for: bundle).state == .cached(target))
+        #expect(await manager.status(for: bundle).state == .complete(target))
         let sibling = target.deletingLastPathComponent().appendingPathComponent(shardName)
         #expect(try Data(contentsOf: sibling) == payload)
         #expect(progress == ModelDownloadProgress(bytesWritten: 8, totalBytes: 8))
@@ -267,7 +267,7 @@ struct HuggingFaceModelDownloadTests {
     }
 
     @Test(arguments: [false, true])
-    func catalogEstimatesNeverRejectVerifiedModelsOrCompanions(shared: Bool) async throws {
+    func verifiedModelsAndCompanionsReportComplete(shared: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let payload = Data([1, 2, 3, 4, 5])
@@ -288,13 +288,11 @@ struct HuggingFaceModelDownloadTests {
             })
         let model = ModelAsset(
             id: "stale", displayName: "Stale estimates", quantization: "Test",
-            fileName: "model.gguf", downloadURL: source, expectedFileSizeBytes: 1,
-            expectedProjectorFileSizeBytes: 99,
+            fileName: "model.gguf", downloadURL: source, projectorIsRequired: true,
             speculativeDrafter: .init(
                 type: .mtp, fileName: "draft.gguf",
                 downloadURL: source.deletingLastPathComponent().appendingPathComponent(
-                    "draft.gguf"),
-                expectedFileSizeBytes: 123),
+                    "draft.gguf")),
             multimodalProjector: .init(
                 repositoryID: "test/repo", fileName: "mmproj.gguf",
                 downloadURL: source.deletingLastPathComponent().appendingPathComponent(
@@ -302,7 +300,7 @@ struct HuggingFaceModelDownloadTests {
         var updates: [ModelDownloadProgress] = []
         try await manager.downloadLanguageModel(model) { updates.append($0) }
         let status = await manager.status(for: model)
-        #expect(status.isReady)
+        #expect(status.isComplete)
         #expect(status.multimodalProjectorURL != nil)
         #expect(status.speculativeDrafterURL != nil)
         #expect(server.getRequestCount == 3)
@@ -314,7 +312,7 @@ struct HuggingFaceModelDownloadTests {
             applicationSupportDirectory: root.appendingPathComponent("private"),
             sharedStorage: shared ? storage : nil,
             metadataResolver: { _ in throw URLError(.notConnectedToInternet) })
-        #expect(await reopened.status(for: model).isReady)
+        #expect(await reopened.status(for: model).isComplete)
         #expect(server.headRequestCount == 3)
     }
 
@@ -363,7 +361,7 @@ struct HuggingFaceModelDownloadTests {
     }
 
     @Test(arguments: [false, true])
-    func missingDrafterNeedsUpdateWithoutRedownloadingTarget(shared: Bool) async throws {
+    func missingDrafterReportsIncompleteWithoutRedownloadingTarget(shared: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let payload = Data([1, 2, 3, 4])
@@ -377,16 +375,16 @@ struct HuggingFaceModelDownloadTests {
             sharedStorage: shared ? storage : nil)
         let model = ModelAsset(
             id: "missing-drafter", displayName: "Model", quantization: "Q4", fileName: "model.gguf",
-            downloadURL: source, expectedFileSizeBytes: 4,
+            downloadURL: source,
             speculativeDrafter: .init(
                 type: .mtp, fileName: "drafter.gguf",
                 downloadURL: source.deletingLastPathComponent().appendingPathComponent(
-                    "drafter.gguf"),
-                expectedFileSizeBytes: 4))
+                    "drafter.gguf")))
         let target = await manager.localModelURL(for: model)
         if shared {
             try await storage.download(
-                source: source, legacyURL: root.appendingPathComponent("missing"), target: target
+                source: source, legacyURL: root.appendingPathComponent("missing"), target: target,
+                checksum: nil
             ) { try payload.write(to: $0) }
         } else {
             try FileManager.default.createDirectory(
@@ -394,11 +392,11 @@ struct HuggingFaceModelDownloadTests {
             try payload.write(to: target)
         }
         let before = await manager.status(for: model)
-        #expect(before.state == .needsUpdate(target))
-        #expect(!before.isReady)
+        #expect(before.state == .incomplete(target))
+        #expect(!before.isComplete)
         #expect(try Data(contentsOf: target) == payload)
-        try await manager.downloadLanguageModel(model) { _ in }
-        #expect(await manager.status(for: model).isReady)
+        try await manager.downloadLanguageModel(model, verification: .allowUnverified) { _ in }
+        #expect(await manager.status(for: model).isComplete)
         #expect(server.getRequestCount == 1)
         #expect(server.requestedPathCount == 1)
         #expect(try Data(contentsOf: target) == payload)
@@ -469,17 +467,15 @@ struct HuggingFaceModelDownloadTests {
             })
         let asset = ModelAsset(
             id: "components", displayName: "Components", quantization: "Test",
-            fileName: "model.gguf", downloadURL: url, expectedFileSizeBytes: 4,
-            expectedProjectorFileSizeBytes: 4,
+            fileName: "model.gguf", downloadURL: url, projectorIsRequired: true,
             speculativeDrafter: .init(
                 type: .mtp, fileName: "drafter.gguf",
-                downloadURL: url.deletingLastPathComponent().appendingPathComponent("drafter.gguf"),
-                expectedFileSizeBytes: 4),
+                downloadURL: url.deletingLastPathComponent().appendingPathComponent("drafter.gguf")),
             multimodalProjector: .init(
                 repositoryID: "test/repo", fileName: "mmproj.gguf",
                 downloadURL: url.deletingLastPathComponent().appendingPathComponent("mmproj.gguf")))
         await #expect(throws: ModelDownloadIntegrityError.self) {
-            try await manager.downloadLanguageModel(asset) { _ in }
+            try await manager.downloadLanguageModel(asset, verification: .allowUnverified) { _ in }
         }
         let rejected: URL
         switch component {
@@ -501,8 +497,7 @@ struct HuggingFaceModelDownloadTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let asset = ModelAsset(
             id: "audio", displayName: "Audio", quantization: "Test",
-            fileName: "model.gguf", downloadURL: url, expectedFileSizeBytes: 4,
-            expectedProjectorFileSizeBytes: 4,
+            fileName: "model.gguf", downloadURL: url, projectorIsRequired: true,
             multimodalProjector: .init(
                 repositoryID: "test/audio", fileName: "mmproj.gguf",
                 downloadURL: url.deletingLastPathComponent().appendingPathComponent("mmproj.gguf")))
@@ -511,7 +506,7 @@ struct HuggingFaceModelDownloadTests {
             at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         try server.payload.write(to: target)
         await #expect(throws: ModelAssetError.self) {
-            try await manager.downloadLanguageModel(asset) { _ in }
+            try await manager.downloadLanguageModel(asset, verification: .allowUnverified) { _ in }
         }
         #expect(try Data(contentsOf: target) == server.payload)
     }
@@ -546,17 +541,15 @@ struct HuggingFaceModelDownloadTests {
         let projector = LanguageModelProjectorAsset(
             repositoryID: "test/repo", fileName: "mmproj.gguf",
             downloadURL: source.deletingLastPathComponent().appendingPathComponent("mmproj.gguf"))
-        func model(updated: Bool) -> ModelAsset {
+        func model() -> ModelAsset {
             ModelAsset(
                 id: "size-change", displayName: "Model", quantization: "Q4", fileName: "model.gguf",
-                downloadURL: source, expectedFileSizeBytes: updated && component == "model" ? 5 : 4,
-                expectedProjectorFileSizeBytes: updated && component == "projector" ? 5 : 4,
+                downloadURL: source, projectorIsRequired: true,
                 speculativeDrafter: .init(
-                    type: .mtp, fileName: "drafter.gguf", downloadURL: drafterSource,
-                    expectedFileSizeBytes: updated && component == "drafter" ? 5 : 4),
+                    type: .mtp, fileName: "drafter.gguf", downloadURL: drafterSource),
                 multimodalProjector: projector)
         }
-        let original = model(updated: false)
+        let original = model()
         let targets = [
             "model": await manager.localModelURL(for: original),
             "drafter": await manager.localSpeculativeDrafterURL(for: original.speculativeDrafter!),
@@ -570,7 +563,8 @@ struct HuggingFaceModelDownloadTests {
                 try await storage.download(
                     source: sources[name]!,
                     legacyURL: root.appendingPathComponent("missing/\(name)"),
-                    target: target
+                    target: target,
+                    checksum: nil
                 ) { try oldBytes.write(to: $0) }
             } else {
                 try FileManager.default.createDirectory(
@@ -578,15 +572,16 @@ struct HuggingFaceModelDownloadTests {
                 try oldBytes.write(to: target)
             }
         }
-        #expect(await manager.status(for: original).isReady)
-        let updated = model(updated: true)
+        #expect(await manager.status(for: original).isComplete)
+        let updated = model()
         let status = await manager.status(for: updated)
-        // A changed catalog estimate never invalidates a previously published file.
-        #expect(status.isReady)
+        // Presence alone never invalidates a previously published file; the
+        // changed Hub digest is what drives replacement below.
+        #expect(status.isComplete)
         #expect(status.multimodalProjectorURL != nil)
         try await manager.downloadLanguageModel(updated) { _ in }
         let repaired = await manager.status(for: updated)
-        #expect(repaired.isReady)
+        #expect(repaired.isComplete)
         #expect(repaired.multimodalProjectorURL != nil)
         #expect(repaired.speculativeDrafterURL != nil)
         for (name, target) in targets {
@@ -615,7 +610,8 @@ struct HuggingFaceModelDownloadTests {
         let oldBytes = Data([1, 2, 3, 4])
         if shared {
             try await storage.download(
-                source: source, legacyURL: root.appendingPathComponent("missing"), target: target
+                source: source, legacyURL: root.appendingPathComponent("missing"), target: target,
+                checksum: nil
             ) { try oldBytes.write(to: $0) }
         } else {
             try FileManager.default.createDirectory(
@@ -623,10 +619,10 @@ struct HuggingFaceModelDownloadTests {
             try oldBytes.write(to: target)
         }
         await #expect(throws: ModelDownloadIntegrityError.self) {
-            try await manager.downloadLanguageModel(model) { _ in }
+            try await manager.downloadLanguageModel(model, verification: .allowUnverified) { _ in }
         }
         #expect(try Data(contentsOf: target) == oldBytes)
-        #expect(await manager.status(for: model).isReady)
+        #expect(await manager.status(for: model).isComplete)
     }
 
     @Test(.timeLimit(.minutes(1)))
@@ -652,7 +648,8 @@ struct HuggingFaceModelDownloadTests {
             Task {
                 try await manager.downloadFile(
                     from: url.deletingLastPathComponent().appendingPathComponent("\(index).bin"),
-                    to: root.appendingPathComponent("encoder/\(index).bin")
+                    to: root.appendingPathComponent("encoder/\(index).bin"),
+                    verification: .allowUnverified
                 ) { _ in }
             }
         }
@@ -676,7 +673,7 @@ struct HuggingFaceModelDownloadTests {
         defer { next.stop() }
         let target = root.appendingPathComponent("next/weights.bin")
         try await manager.downloadFile(
-            from: nextURL, to: target
+            from: nextURL, to: target, verification: .allowUnverified
         ) { _ in }
         #expect(try Data(contentsOf: target) == payload)
         #expect(next.rangeRequestCount == 2)
@@ -743,7 +740,6 @@ struct HuggingFaceModelDownloadTests {
             quantization: "Q4_K_M",
             fileName: "download-test.gguf",
             downloadURL: url,
-            expectedFileSizeBytes: Int64(byteCount),
             detail: "",
             isCustom: true
         )
@@ -766,7 +762,7 @@ struct HuggingFaceModelDownloadTests {
         }
 
         let asset = Self.makeAsset(url: url, byteCount: payload.count)
-        try await manager.downloadLanguageModel(asset) { _ in }
+        try await manager.downloadLanguageModel(asset, verification: .allowUnverified) { _ in }
 
         #expect(server.rangeRequestCount >= 2)
         #expect(!server.sentAuthorization)
@@ -795,7 +791,7 @@ struct HuggingFaceModelDownloadTests {
         }
 
         let asset = Self.makeAsset(url: url, byteCount: payload.count)
-        try await manager.downloadLanguageModel(asset) { _ in }
+        try await manager.downloadLanguageModel(asset, verification: .allowUnverified) { _ in }
 
         let downloaded = try Data(
             contentsOf: root.appendingPathComponent("Models").appendingPathComponent(
@@ -818,7 +814,7 @@ struct HuggingFaceModelDownloadTests {
         }
 
         let asset = Self.makeAsset(url: url, byteCount: payload.count)
-        try await manager.downloadLanguageModel(asset) { _ in }
+        try await manager.downloadLanguageModel(asset, verification: .allowUnverified) { _ in }
 
         let downloaded = try Data(
             contentsOf: root.appendingPathComponent("Models").appendingPathComponent(
@@ -842,13 +838,13 @@ struct HuggingFaceModelDownloadTests {
         let (manager, root) = Self.makeManager()
         defer { try? FileManager.default.removeItem(at: root) }
         let asset = Self.makeAsset(url: url, byteCount: server.payload.count)
-        let download = Task { try await manager.downloadLanguageModel(asset) { _ in } }
+        let download = Task { try await manager.downloadLanguageModel(asset, verification: .allowUnverified) { _ in } }
         for await _ in heads { break }
         await manager.cancelLanguageModelDownload(asset)
         do {
             try await download.value
             Issue.record("Expected cancellation during HEAD")
-        } catch ModelAssetError.cancelled {
+        } catch is CancellationError {
         }
         #expect(server.getRequestCount == 0)
         #expect(!server.sentAuthorization)
@@ -867,7 +863,9 @@ struct HuggingFaceModelDownloadTests {
         // error without requiring the test machine to run out of space.
         let handle = try FileHandle(forReadingFrom: path)
         defer { try? handle.close() }
-        let delegate = ChunkDownloadDelegate(fileHandle: handle, expectedLength: 1024) { _ in }
+        let delegate = ChunkDownloadDelegate(
+            fileHandle: handle, expectedOffset: 0, expectedLength: 1024, expectedTotalBytes: 1024
+        ) { _ in }
         let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         var request = URLRequest(url: url)
@@ -899,13 +897,13 @@ struct HuggingFaceModelDownloadTests {
         HuggingFaceModelAssetManager.parallelDownloadMinimumBytes = 1
         defer { HuggingFaceModelAssetManager.parallelDownloadMinimumBytes = originalMinimum }
         let asset = Self.makeAsset(url: url, byteCount: server.payload.count)
-        let download = Task { try await manager.downloadLanguageModel(asset) { _ in } }
+        let download = Task { try await manager.downloadLanguageModel(asset, verification: .allowUnverified) { _ in } }
         for await _ in gets { break }
         download.cancel()
         do {
             try await download.value
             Issue.record("Expected cancellation of active downloads")
-        } catch ModelAssetError.cancelled {
+        } catch is CancellationError {
         }
         let target = await manager.localModelURL(for: asset)
         #expect(!FileManager.default.fileExists(atPath: target.path))
@@ -927,7 +925,9 @@ struct HuggingFaceModelDownloadTests {
             signalWrite.finish()
         }
         let delegate = ChunkDownloadDelegate(
-            fileHandle: handle, expectedLength: Int64(server.payload.count)
+            fileHandle: handle, expectedOffset: 0,
+            expectedLength: Int64(server.payload.count),
+            expectedTotalBytes: Int64(server.payload.count)
         ) { _ in
             signalWrite.yield(())
             _ = releaseCallback.wait(timeout: .now() + 10)
@@ -951,8 +951,228 @@ struct HuggingFaceModelDownloadTests {
         do {
             _ = try await download.value
             Issue.record("Expected range cancellation")
-        } catch ModelAssetError.cancelled {
+        } catch is CancellationError {
         }
         #expect(completed)
+    }
+
+    @Test func completeStatusIsPresenceUntilVerified() async throws {
+        let payload = Data([9, 8, 7, 6, 5])
+        let server = LocalRangeHTTPServer(payload: payload)
+        let url = try server.start()
+        defer { server.stop() }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let digest = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let manager = HuggingFaceModelAssetManager(
+            applicationSupportDirectory: root,
+            checksumResolver: { _ in .sha256(digest) })
+        let asset = Self.makeAsset(url: url, byteCount: payload.count)
+        try await manager.downloadLanguageModel(asset, verification: .allowUnverified) { _ in }
+        let target = manager.localModelURL(for: asset)
+        // Same-size corruption: presence still reports complete, integrity
+        // verification is what catches it, and redownload repairs it.
+        try Data([1, 2, 3, 4, 5]).write(to: target)
+        #expect(await manager.status(for: asset).state == .complete(target))
+        #expect(await manager.status(for: asset).isComplete)
+        await #expect(throws: ModelDownloadIntegrityError.self) {
+            _ = try await manager.verify(asset)
+        }
+        try await manager.downloadLanguageModel(asset, verification: .allowUnverified) { _ in }
+        #expect(try Data(contentsOf: target) == payload)
+        _ = try await manager.verify(asset)
+    }
+
+    @Test func nonHubDownloadFileRequiresExplicitUnverifiedPolicy() async throws {
+        let payload = Data([3, 1, 4, 1, 5])
+        let server = LocalRangeHTTPServer(payload: payload)
+        let url = try server.start()
+        defer { server.stop() }
+        let (manager, root) = Self.makeManager()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let target = root.appendingPathComponent("weights.bin")
+        await #expect(throws: ModelAssetError.verificationRequired("127.0.0.1")) {
+            try await manager.downloadFile(from: url, to: target) { _ in }
+        }
+        #expect(!FileManager.default.fileExists(atPath: target.path))
+        try await manager.downloadFile(
+            from: url, to: target, verification: .allowUnverified) { _ in }
+        #expect(try Data(contentsOf: target) == payload)
+    }
+
+    @Test func snapshotURLsPercentEncodeFileNames() throws {
+        let url = try #require(
+            HuggingFaceSnapshot.downloadURL(
+                repository: "owner/repo", revision: "abc123", path: "my file #1.gguf"))
+        #expect(url.absoluteString == "https://huggingface.co/owner/repo/resolve/abc123/my%20file%20%231.gguf")
+        let api = try #require(HuggingFaceSnapshot.apiURL(repository: "owner/repo", revision: "main"))
+        #expect(api.host == "huggingface.co")
+        #expect(api.absoluteString.contains("blobs=true"))
+        let slashAPI = try #require(
+            HuggingFaceSnapshot.apiURL(repository: "owner/repo", revision: "feature/foo"))
+        #expect(slashAPI.absoluteString.contains("/revision/feature/foo"))
+        #expect(!slashAPI.absoluteString.contains("%2F"))
+    }
+
+    @Test func httpErrorsAreSanitizedToStatusAndHost() throws {
+        let response = try #require(
+            HTTPURLResponse(
+                url: URL(string: "https://huggingface.co/o/r/resolve/main/m.gguf?sig=SECRET")!,
+                statusCode: 404, httpVersion: nil,
+                headerFields: ["Set-Cookie": "session=SECRET"]))
+        let error = ModelDownloadHTTPResponse.httpError(response)
+        #expect(error == .httpStatus(code: 404, host: "huggingface.co"))
+        #expect(!error.localizedDescription.contains("SECRET"))
+    }
+
+    @Test(arguments: [false, true])
+    func hubBlobURLCatalogModelFailsClosedWithoutChecksum(allowUnverified: Bool) async throws {
+        // A Hub-host URL that is not a /resolve/ URL has no digest source;
+        // it must fail closed under BOTH policies, never publish HTML
+        // error bytes as a model.
+        let (manager, root) = Self.makeManager()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let asset = ModelAsset(
+            id: "blob", displayName: "Blob", quantization: "Test", fileName: "model.gguf",
+            downloadURL: URL(string: "https://huggingface.co/o/r/blob/main/model.gguf")!)
+        await #expect(throws: ModelDownloadIntegrityError.missingChecksum) {
+            try await manager.downloadLanguageModel(
+                asset, verification: allowUnverified ? .allowUnverified : .hubMetadataRequired
+            ) { _ in }
+        }
+        let target = manager.localModelURL(for: asset)
+        #expect(!FileManager.default.fileExists(atPath: target.path))
+    }
+
+    @Test func httpHubURLFailsClosedUnderAllowUnverified() async throws {
+        // Host-based fail-closed includes plaintext schemes: an http://
+        // Hub URL must not downgrade to unverified under allowUnverified.
+        let (manager, root) = Self.makeManager()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let asset = ModelAsset(
+            id: "http-blob", displayName: "HTTP Blob", quantization: "Test",
+            fileName: "model.gguf",
+            downloadURL: URL(string: "http://huggingface.co/o/r/blob/main/model.gguf")!)
+        await #expect(throws: ModelDownloadIntegrityError.missingChecksum) {
+            try await manager.downloadLanguageModel(asset, verification: .allowUnverified) { _ in }
+        }
+    }
+
+    @Test func existingOptionalProjectorWithoutDigestRequiresPolicy() async throws {
+        // Optional + already present + non-Hub source: the default policy
+        // must still demand a digest (mirroring verify()), even though
+        // nothing needs downloading.
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mainBytes = Data([1, 2, 3, 4, 5])
+        let digest = SHA256.hash(data: mainBytes).map { String(format: "%02x", $0) }.joined()
+        let manager = HuggingFaceModelAssetManager(
+            applicationSupportDirectory: root,
+            checksumResolver: { url in
+                url.lastPathComponent == "mmproj.gguf"
+                    ? nil
+                    : .sha256(digest)
+            })
+        let projector = LanguageModelProjectorAsset(
+            repositoryID: "test/repo", fileName: "mmproj.gguf",
+            downloadURL: URL(string: "http://127.0.0.1:1/mmproj.gguf")!)
+        let asset = ModelAsset(
+            id: "opt-proj", displayName: "OP", quantization: "Test", fileName: "model.gguf",
+            downloadURL: URL(string: "http://127.0.0.1:1/model.gguf")!,
+            multimodalProjector: projector)
+        let mainTarget = manager.localModelURL(for: asset)
+        try FileManager.default.createDirectory(
+            at: mainTarget.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try mainBytes.write(to: mainTarget)
+        let projectorTarget = manager.localMultimodalProjectorURL(for: projector)
+        try FileManager.default.createDirectory(
+            at: projectorTarget.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data([9, 9, 9]).write(to: projectorTarget)
+        await #expect(throws: ModelAssetError.verificationRequired("127.0.0.1")) {
+            try await manager.downloadLanguageModel(asset) { _ in }
+        }
+        try await manager.downloadLanguageModel(asset, verification: .allowUnverified) { _ in }
+        #expect(await manager.status(for: asset).isComplete)
+    }
+
+    @Test func catalogDownloadRequiresPolicyForNonHubURLs() async throws {
+        let payload = Data([4, 3, 2, 1])
+        let server = LocalRangeHTTPServer(payload: payload)
+        let url = try server.start()
+        defer { server.stop() }
+        let (manager, root) = Self.makeManager()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let asset = Self.makeAsset(url: url, byteCount: payload.count)
+        await #expect(throws: ModelAssetError.verificationRequired("127.0.0.1")) {
+            try await manager.downloadLanguageModel(asset) { _ in }
+        }
+        try await manager.downloadLanguageModel(asset, verification: .allowUnverified) { _ in }
+        #expect(await manager.status(for: asset).isComplete)
+    }
+
+    @Test func requiredProjectorWithoutAssetIsInertAndEmptyFileIsMissing() async throws {
+        let (manager, root) = Self.makeManager()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let asset = ModelAsset(
+            id: "no-projector", displayName: "NP", quantization: "Test", fileName: "model.gguf",
+            downloadURL: URL(string: "https://huggingface.co/o/r/resolve/main/model.gguf")!,
+            projectorIsRequired: true)
+        let target = manager.localModelURL(for: asset)
+        try FileManager.default.createDirectory(
+            at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        #expect(await manager.status(for: asset).state == .missing)
+        try Data().write(to: target)
+        #expect(await manager.status(for: asset).state == .missing)
+        try Data([1]).write(to: target)
+        #expect(await manager.status(for: asset).isComplete)
+    }
+
+    @Test func corruptContentRangeFallsBackToSingleStream() async throws {
+        let payload = Self.makePayload(768 * 1024)
+        let server = LocalRangeHTTPServer(payload: payload)
+        server.corruptRangeHeaders = true
+        let url = try server.start()
+        defer { server.stop() }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let digest = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let manager = HuggingFaceModelAssetManager(
+            applicationSupportDirectory: root,
+            checksumResolver: { _ in .sha256(digest) })
+        let originalMinimum = HuggingFaceModelAssetManager.parallelDownloadMinimumBytes
+        let originalChunkCount = HuggingFaceModelAssetManager.parallelDownloadChunkCount
+        HuggingFaceModelAssetManager.parallelDownloadMinimumBytes = 512 * 1024
+        HuggingFaceModelAssetManager.parallelDownloadChunkCount = 3
+        defer {
+            HuggingFaceModelAssetManager.parallelDownloadMinimumBytes = originalMinimum
+            HuggingFaceModelAssetManager.parallelDownloadChunkCount = originalChunkCount
+        }
+        let asset = Self.makeAsset(url: url, byteCount: payload.count)
+        try await manager.downloadLanguageModel(asset) { _ in }
+        let downloaded = try Data(
+            contentsOf: root.appendingPathComponent("Models").appendingPathComponent(
+                "download-test.gguf"))
+        #expect(downloaded == payload)
+        // Pin the fallback itself: at least one range attempt was made and
+        // rejected, then a full single-stream GET completed the file.
+        // (Accepting the corrupt header and assembling ranges would leave
+        // getRequestCount == rangeRequestCount.)
+        #expect(server.rangeRequestCount >= 1)
+        #expect(server.getRequestCount > server.rangeRequestCount)
+    }
+
+    @Test func verifyRemoteWithoutDigestThrowsUnderDefaultPolicy() async throws {
+        let (manager, root) = Self.makeManager()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let asset = Self.makeAsset(
+            url: URL(string: "http://127.0.0.1:1/model.gguf")!, byteCount: 1)
+        let target = manager.localModelURL(for: asset)
+        try FileManager.default.createDirectory(
+            at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data([1]).write(to: target)
+        await #expect(throws: ModelAssetError.verificationRequired("127.0.0.1")) {
+            _ = try await manager.verify(asset)
+        }
+        #expect(try await manager.verify(asset, verification: .allowUnverified).isComplete)
     }
 }

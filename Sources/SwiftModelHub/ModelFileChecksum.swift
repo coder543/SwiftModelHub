@@ -46,7 +46,7 @@ enum ModelFileChecksum: Sendable, Equatable {
     case .sha256: actual = try Self.hash(url, using: SHA256())
     case .gitBlobSHA1:
       let bytes = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize
-      guard let bytes else { throw ModelAssetError.badResponse }
+      guard let bytes else { throw ModelAssetError.invalidResponse }
       var hash = Insecure.SHA1()
       hash.update(data: Data("blob \(bytes)\0".utf8))
       actual = try Self.hash(url, using: hash)
@@ -82,8 +82,43 @@ enum ModelFileChecksum: Sendable, Equatable {
     try await ModelFileMetadata.fromHuggingFace(url, configuration: configuration)?.checksum
   }
 
+  /// Hub host regardless of scheme: canonical hosts, `hf.co`, and
+  /// `*.huggingface.co` subdomains. Fail-closed checks use this so a
+  /// plaintext `http://` Hub URL cannot downgrade to unverified.
+  static func isHubHost(_ url: URL) -> Bool {
+    guard var host = url.host?.lowercased() else { return false }
+    while host.hasSuffix(".") { host.removeLast() }
+    return host == "huggingface.co" || host == "hf.co" || host.hasSuffix(".huggingface.co")
+  }
+
+  /// HTTPS Hub URL — the shape actually fetched for metadata.
   static func isHubURL(_ url: URL) -> Bool {
-    url.scheme == "https" && (url.host == "huggingface.co" || url.host == "hf.co")
+    url.scheme == "https" && isHubHost(url)
+  }
+
+  /// A Hub `/resolve/<revision>/<path>` download URL — the shape whose HEAD
+  /// response carries the file's digest in `X-Linked-Etag`.
+  static func isHubResolveURL(_ url: URL) -> Bool {
+    guard isHubURL(url),
+      let resolve = url.pathComponents.firstIndex(of: "resolve"),
+      resolve > 1, url.pathComponents.count > resolve + 2
+    else { return false }
+    return true
+  }
+
+  /// Verifies without occupying the canvas actor's executor: hashing a
+  /// multi-gigabyte model is seconds of synchronous file IO, so it runs
+  /// detached with caller cancellation forwarded into the chunk loop.
+  func verify(offActor url: URL, displayName: String? = nil) async throws {
+    let checksum = self
+    let task = Task.detached(priority: .utility) {
+      try checksum.verify(url, displayName: displayName)
+    }
+    try await withTaskCancellationHandler {
+      try await task.value
+    } onCancel: {
+      task.cancel()
+    }
   }
 
   static func fromHuggingFace(_ response: HTTPURLResponse) -> Self? {
@@ -106,10 +141,7 @@ struct ModelFileMetadata: Sendable {
   static func fromHuggingFace(_ url: URL, configuration: URLSessionConfiguration = .ephemeral)
     async throws -> Self?
   {
-    guard ModelFileChecksum.isHubURL(url),
-      let resolve = url.pathComponents.firstIndex(of: "resolve"),
-      resolve > 1, url.pathComponents.count > resolve + 2
-    else { return nil }
+    guard ModelFileChecksum.isHubResolveURL(url) else { return nil }
     let session = URLSession(
       configuration: configuration, delegate: ChecksumMetadataRedirectDelegate(),
       delegateQueue: nil
@@ -118,11 +150,13 @@ struct ModelFileMetadata: Sendable {
     var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
     request.httpMethod = "HEAD"
     request.timeoutInterval = 30
-    let (_, response) = try await session.data(for: request)
+    let (_, response) = try await normalizeCancellationError {
+      try await session.data(for: request)
+    }
     try Task.checkCancellation()
-    guard let response = response as? HTTPURLResponse else { throw ModelAssetError.badResponse }
+    guard let response = response as? HTTPURLResponse else { throw ModelAssetError.invalidResponse }
     guard (200..<400).contains(response.statusCode) else {
-      throw ModelDownloadHTTPResponse.error(response)
+      throw ModelDownloadHTTPResponse.httpError(response)
     }
     return try fromHuggingFace(response)
   }
@@ -142,18 +176,23 @@ struct ModelFileMetadata: Sendable {
   }
 }
 
+/// Normalizes the URL-loading system's cancellation spelling to
+/// `CancellationError` at public entry points whose HEAD probes use
+/// `URLSession.data(for:)` directly.
+func normalizeCancellationError<T>(_ body: () async throws -> T) async throws -> T {
+  do {
+    return try await body()
+  } catch let error as URLError where error.code == .cancelled {
+    throw CancellationError()
+  }
+}
+
 enum ModelDownloadHTTPResponse {
-  static func error(_ response: HTTPURLResponse) -> NSError {
-    let headers = response.allHeaderFields.reduce(into: [String: String]()) { result, field in
-      result[String(describing: field.key)] = String(describing: field.value)
-    }
-    var info: [String: Any] = [
-      NSLocalizedDescriptionKey:
-        "HTTP \(response.statusCode): \(HTTPURLResponse.localizedString(forStatusCode: response.statusCode)).",
-      "Response headers": headers,
-    ]
-    if let url = response.url { info[NSURLErrorFailingURLErrorKey] = url }
-    return NSError(domain: "SwiftModelHub.HTTP", code: response.statusCode, userInfo: info)
+  /// Sanitized HTTP failure: status and host only. Final resolved URLs can
+  /// carry signed CDN query strings and headers can carry credentials, so
+  /// neither ever enters an error handed to callers.
+  static func httpError(_ response: HTTPURLResponse) -> ModelAssetError {
+    .httpStatus(code: response.statusCode, host: response.url?.host)
   }
 }
 
