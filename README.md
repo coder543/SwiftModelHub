@@ -116,6 +116,74 @@ sizes, and LFS SHA-256 digests where available — useful for selection and
 planning. The downloaders still obtain their verification digest from Hub
 metadata themselves; you never pass a size or checksum in.
 
+### Example: downloading a model bundle
+
+Many models ship as a directory of files — encoder/decoder graphs,
+tokenizers, configs — published as one repository revision. There is no
+catalog type for these: you resolve a snapshot, download the files you
+selected into a staging directory named for the pinned revision (so a
+retry reuses what's already verified), validate the staged bundle with
+your own checks, and only then publish it over the installed copy:
+
+```swift
+func downloadBundle(
+    manager: HuggingFaceModelAssetManager, root: URL, destination: URL
+) async throws {
+    let snapshot = try await HuggingFaceSnapshot.resolve(
+        repository: "owner/speech-model", prefix: "model/")
+    // Selection is yours: which files this bundle needs. Paths here are
+    // relative to the prefix, matching `snapshot.files`.
+    let required: Set<String> = [
+        "encoder.mlmodelc/data.bin", "decoder.mlmodelc/data.bin", "tokens.txt",
+    ]
+    let files = snapshot.files.filter { required.contains($0.path) }
+
+    let fm = FileManager.default
+    let stage = root.appending(path: ".\(snapshot.revision).download")
+    try fm.createDirectory(at: stage, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: stage) }
+
+    // Reuse the installed copy's files: `downloadFile` verifies any
+    // existing destination against Hub metadata before reusing it, and
+    // fetches whatever is missing or mismatched.
+    for file in files {
+        let previous = destination.appending(path: file.path)
+        if fm.fileExists(atPath: previous.path) {
+            let staged = stage.appending(path: file.path)
+            try fm.createDirectory(
+                at: staged.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.copyItem(at: previous, to: staged)
+        }
+    }
+
+    try await withThrowingTaskGroup(of: Void.self) { group in
+        for file in files {
+            group.addTask {
+                try await manager.downloadFile(
+                    from: file.downloadURL, to: stage.appending(path: file.path)
+                ) { _ in /* aggregate progress here if you need it */ }
+            }
+        }
+    }
+
+    try validateBundle(at: stage) // your bundle semantics, not the hub's
+
+    if fm.fileExists(atPath: destination.path) {
+        _ = try fm.replaceItemAt(destination, withItemAt: stage)
+    } else {
+        try fm.moveItem(at: stage, to: destination)
+    }
+}
+```
+
+Every file's bytes are verified against its Hub digest before
+publication; a failed or cancelled transfer leaves the installed bundle
+untouched. On watchOS, the same flow uses `BackgroundModelFileDownloads`
+per file (next section) with your validation and publish step after
+`.ready`. If your bundles ship as uncompressed tar archives instead,
+`ModelBundleArchive.install(at:into:maximumBytes:validate:)` below does
+the staging and publication for you.
+
 ### Background downloads (iOS and watchOS)
 
 `BackgroundModelFileDownloads` provides durable single-file transfers that
